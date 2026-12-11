@@ -94,7 +94,9 @@ npm test                                  # checksums + tests (Node 22+)
 
 Flags: `-O3 -ffp-contract=off -fno-exceptions -fno-rtti -DRC_DISABLE_ASSERTS -DDT_VIRTUAL_QUERYFILTER`. Measured
 alternatives (interleaved runs): a `-msimd128` build was no faster (Recast and Detour are scalar code) with
-identical output, and `-Os` was slower (rebuild 21-23 vs 17 ms, path 8.1-8.5 vs 7.3 µs). `DEBUG=1 npm run build:wasm` also writes an
+identical output, `-Os` was slower (rebuild 21-23 vs 17 ms, path 8.1-8.5 vs 7.3 µs), and `-O2` and `-O3 -flto` gave
+mixed results (better on some measures, worse on others, on a loaded host), so `-O3` stays. Every variant produced
+byte-identical paths and polygons. `DEBUG=1 npm run build:wasm` also writes an
 assertion build (`wasm/recast.debug.mjs`, not committed).
 
 Recast/Detour is pinned as a git submodule at commit 9f4ce64458 (February 2026), not the v1.6.0 tag (2023): the
