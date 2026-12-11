@@ -16,7 +16,7 @@
  * Ownership (M0): the mesh owns its native navmesh until `dispose()` (or the engine's); the native side
  * copies the floor and obstacles, so callers keep their arrays. Results are fresh JS values.
  */
-import { NavigationInputError, NAVIGATION_LIMITS, type NavigationEngine } from "./engine.js";
+import { NavigationInputError, NAVIGATION_LIMITS, type NativeShim } from "./native.js";
 
 /** World-space point (Y up). */
 export type Vec3 = readonly [number, number, number];
@@ -201,7 +201,7 @@ export class NavMesh {
 
   /** @internal Use NavigationEngine.createNavMesh. */
   constructor(
-    private readonly engine: NavigationEngine,
+    private readonly native: NativeShim,
     config: NavMeshConfig,
     private readonly onDispose: () => void
   ) {
@@ -234,9 +234,9 @@ export class NavMesh {
       world.max[1]
     ];
     if (values.length !== CONFIG_FLOATS) throw new Error("waifu-navigation: config layout");
-    this.handle = engine.withRegion(CONFIG_FLOATS, (p) => {
-      engine.writeFloats(p, values);
-      return engine.call("createNavMesh", "rn_create", p, CONFIG_FLOATS);
+    this.handle = native.withRegion(CONFIG_FLOATS, (p) => {
+      native.writeFloats(p, values);
+      return native.call("createNavMesh", "rn_create", p, CONFIG_FLOATS);
     });
     this.radius = { max: radius.max, step: radius.step };
     this.cellSize = cellSize;
@@ -270,7 +270,7 @@ export class NavMesh {
     }
     const slot = this.floors.slotFor(id);
     if (slot < 0) throw new NavigationInputError("setFloor", -1);
-    const e = this.engine;
+    const e = this.native;
     e.withRegion(vertices.length + indices.length, (p) => {
       e.writeFloats(p, vertices);
       const tris = p + vertices.length * 4;
@@ -285,7 +285,7 @@ export class NavMesh {
     const h = this.live();
     const slot = this.floors.slotOf(id);
     if (slot === undefined) return false;
-    this.engine.call("removeFloor", "rn_remove_floor", h, slot);
+    this.native.call("removeFloor", "rn_remove_floor", h, slot);
     this.floors.release(id, slot);
     return true;
   }
@@ -302,7 +302,7 @@ export class NavMesh {
     const records = encodeShapes(shapes);
     const slot = this.obstacles.slotFor(id);
     if (slot < 0) throw new NavigationInputError("setObstacle", -1);
-    const e = this.engine;
+    const e = this.native;
     e.withRegion(records.length, (p) => {
       e.writeFloats(p, records);
       e.call("setObstacle", "rn_set_obstacle", h, slot, p, records.length);
@@ -315,7 +315,7 @@ export class NavMesh {
     const h = this.live();
     const slot = this.obstacles.slotOf(id);
     if (slot === undefined) return false;
-    this.engine.call("removeObstacle", "rn_remove_obstacle", h, slot);
+    this.native.call("removeObstacle", "rn_remove_obstacle", h, slot);
     this.obstacles.release(id, slot);
     return true;
   }
@@ -335,7 +335,7 @@ export class NavMesh {
    */
   prepare(radius: number): BuildStats {
     const h = this.live();
-    const e = this.engine;
+    const e = this.native;
     const stats = e.withRegion(STATS_FLOATS, (p) => {
       e.call("prepare", "rn_build", h, radius, p);
       return e.readFloats(p, STATS_FLOATS);
@@ -379,7 +379,7 @@ export class NavMesh {
     const n = pointCount(points, "nearest");
     if (out.length < 4 * n) throw new NavigationInputError("nearest", -5);
     const q = this.queryArgs(options);
-    const e = this.engine;
+    const e = this.native;
     return e.withRegion(7 * n, (p) => {
       e.writeFloats(p, points);
       const o = p + 3 * n * 4;
@@ -394,7 +394,7 @@ export class NavMesh {
     const h = this.live();
     const q = this.queryArgs(options);
     if (!Number.isInteger(maxPoints) || maxPoints < 2 || maxPoints > NAVIGATION_LIMITS.pathPoints) throw new NavigationInputError("findPath", -5);
-    const e = this.engine;
+    const e = this.native;
     return e.withRegion(6 + PATH_HEADER + 3 * maxPoints, (p) => {
       e.writeFloats(p, from);
       e.writeFloats(p, to, 3);
@@ -420,7 +420,7 @@ export class NavMesh {
     const n = pointCount(points, "raycast");
     if (n < 2) throw new NavigationInputError("raycast", -5);
     const q = this.queryArgs(options);
-    const e = this.engine;
+    const e = this.native;
     return e.withRegion(3 * n + 7, (p) => {
       e.writeFloats(p, points);
       const o = p + 3 * n * 4;
@@ -445,7 +445,7 @@ export class NavMesh {
     if (!Number.isInteger(count) || count < 0) throw new NavigationInputError("randomPoints", -5);
     if (count > NAVIGATION_LIMITS.batch) throw new NavigationInputError("randomPoints", -1);
     if (!Number.isInteger(options.seed) || options.seed < 0 || options.seed > 0xffffffff) throw new NavigationInputError("randomPoints", -5);
-    const e = this.engine;
+    const e = this.native;
     return e.withRegion(3 + 3 * count, (p) => {
       e.writeFloats(p, center);
       const o = p + 12;
@@ -467,7 +467,7 @@ export class NavMesh {
     const n = pointCount(points, "wallDistance");
     if (out.length < 2 * n) throw new NavigationInputError("wallDistance", -5);
     const slot = this.ignoreSlot(ignore);
-    const e = this.engine;
+    const e = this.native;
     e.withRegion(5 * n, (p) => {
       e.writeFloats(p, points);
       const o = p + 3 * n * 4;
@@ -485,7 +485,7 @@ export class NavMesh {
   boxClear(box: BoxQuery, ignore?: string): BoxClearResult {
     const h = this.live();
     const slot = this.ignoreSlot(ignore);
-    const e = this.engine;
+    const e = this.native;
     return e.withRegion(9, (p) => {
       e.writeFloats(p, [box.center[0], box.center[1], box.center[2], box.yaw, box.half[0], box.half[1], box.half[2], box.margin ?? 0]);
       const o = p + 8 * 4;
@@ -499,7 +499,7 @@ export class NavMesh {
   /** The class mesh's polygons for `radius` (display, tests). */
   polygons(radius: number): NavPolygon[] {
     const h = this.live();
-    const e = this.engine;
+    const e = this.native;
     const need = e.call("polygons", "rn_export", h, radius, 0, 0);
     const data = e.withRegion(Math.max(need, 1), (p) => {
       e.call("polygons", "rn_export", h, radius, p, need);
@@ -521,12 +521,12 @@ export class NavMesh {
     const h = this.handle;
     this.handle = 0;
     this.onDispose();
-    this.engine.call("dispose", "rn_destroy", h);
+    this.native.call("dispose", "rn_destroy", h);
   }
 
   private live(): number {
     if (this.handle === 0) throw new Error("waifu-navigation: navmesh disposed");
-    this.engine.assertLive();
+    this.native.assertLive();
     return this.handle;
   }
 

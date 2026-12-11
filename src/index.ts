@@ -1,11 +1,5 @@
-export {
-  loadNavigationEngine,
-  NAVIGATION_LIMITS,
-  NavigationEngine,
-  NavigationInputError,
-  type LoadNavigationEngineOptions,
-  type WasmSource
-} from "./engine.js";
+export { loadNavigationEngine, NavigationEngine, type LoadNavigationEngineOptions, type WasmSource } from "./engine.js";
+export { NAVIGATION_LIMITS, NavigationInputError } from "./native.js";
 export {
   DEFAULT_NAVMESH_CONFIG,
   floorDisc,
