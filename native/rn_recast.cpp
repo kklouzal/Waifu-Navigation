@@ -47,6 +47,8 @@
 #define RN_ERR_STATE ( -6 )
 #define RN_ERR_MEMORY ( -7 )
 #define RN_ERR_BUILD ( -8 )
+// spanAt's "no walkable span here", distinct from every RN_ERR_* code.
+#define RN_NO_SPAN ( -1000 )
 
 // Limits.
 #define RN_MAX_NAVMESHES 32
@@ -602,6 +604,10 @@ RN_API int rn_create( const float* config, int count )
 	if ( !( c.cs >= 0.005f && c.cs <= 1.0f ) || !( c.ch >= 0.005f && c.ch <= 1.0f ) )
 		return RN_ERR_PARAM;
 	if ( !( c.agentHeight >= 2.0f * c.ch && c.agentHeight <= 20.0f ) || !( c.agentClimb >= 0.0f && c.agentClimb < c.agentHeight ) )
+		return RN_ERR_PARAM;
+	// Compact spans store their clearance in 8 bits (rcCompactSpan::h, clamped at 255 cells): a taller headroom
+	// connects no cells, and the whole floor would read as edges.
+	if ( ceilf( c.agentHeight / c.ch ) > 255.0f )
 		return RN_ERR_PARAM;
 	if ( !( c.maxSlope >= 0.0f && c.maxSlope < 90.0f ) )
 		return RN_ERR_PARAM;
@@ -1593,7 +1599,7 @@ RN_API int rn_find_path( int handle, const float* in, float radius, int ignore, 
 		return RN_ERR_PARAM;
 	if ( ( err = pointArgs( in, 6 ) ) != 0 )
 		return err;
-	rnClass* k = queryArgs( m, radius, ignore, snapH, snapV, &err );
+	const rnClass* k = queryArgs( m, radius, ignore, snapH, snapV, &err );
 	if ( k == NULL )
 		return err;
 	memset( out, 0, sizeof( float ) * RN_PATH_HEADER );
@@ -1666,7 +1672,7 @@ RN_API int rn_raycast( int handle, const float* points, int count, float radius,
 		return RN_ERR_LIMIT;
 	if ( ( err = pointArgs( points, 3 * count ) ) != 0 )
 		return err;
-	rnClass* k = queryArgs( m, radius, ignore, snapH, snapV, &err );
+	const rnClass* k = queryArgs( m, radius, ignore, snapH, snapV, &err );
 	if ( k == NULL )
 		return err;
 	memset( out, 0, sizeof( float ) * 7 );
@@ -1812,16 +1818,16 @@ RN_API int rn_random( int handle, const float* center, float maxRadius, int coun
 
 // The walkable floor span under (x, y, z): in the tile containing the point (its heightfield built if needed),
 // the span of the point's cell whose floor is nearest y within the agent's climb (plus a cell height). Returns
-// the span (and *tile), -1 when none, or an error (< -1: a tile heightfield failed to build).
+// the span (and *tile), RN_NO_SPAN when none, or an RN_ERR_* code (a tile heightfield failed to build).
 static int spanAt( rnNavmesh* m, const float* p, const rnTile** tile )
 {
 	const float fx = floorf( ( p[0] - m->cfg.worldMin[0] ) / m->tileSize ), fz = floorf( ( p[2] - m->cfg.worldMin[1] ) / m->tileSize );
 	if ( fx < 0.0f || fz < 0.0f || fx >= (float)m->tilesX || fz >= (float)m->tilesZ )
-		return -1;
+		return RN_NO_SPAN;
 	const int ti = (int)fx + (int)fz * m->tilesX;
 	const rnTile* t = &m->tiles[ti];
 	if ( !t->hasFloor )
-		return -1;
+		return RN_NO_SPAN;
 	if ( !t->built )
 	{
 		const int err = buildTileFloor( m, ti );
@@ -1830,13 +1836,13 @@ static int spanAt( rnNavmesh* m, const float* p, const rnTile** tile )
 	}
 	const rcCompactHeightfield* chf = t->chf;
 	if ( chf == NULL )
-		return -1;
+		return RN_NO_SPAN;
 	int x = (int)floorf( ( p[0] - chf->bmin[0] ) / chf->cs ), z = (int)floorf( ( p[2] - chf->bmin[2] ) / chf->cs );
 	// A point on the tile's far edge belongs to the cell inside.
 	x = x < 0 ? 0 : ( x >= chf->width ? chf->width - 1 : x );
 	z = z < 0 ? 0 : ( z >= chf->height ? chf->height - 1 : z );
 	const rcCompactCell& cell = chf->cells[x + z * chf->width];
-	int best = -1;
+	int best = RN_NO_SPAN;
 	float bestDy = m->cfg.agentClimb + chf->ch;
 	for ( int i = (int)cell.index, ni = (int)( cell.index + cell.count ); i < ni; ++i )
 	{
@@ -1876,14 +1882,14 @@ RN_API int rn_wall_distance( int handle, const float* points, int count, int ign
 		float* o = out + 2 * i;
 		const rnTile* t = NULL;
 		const int s = spanAt( m, p, &t );
-		if ( s < -1 )
-			return s;
-		if ( s < 0 )
+		if ( s == RN_NO_SPAN )
 		{
 			o[0] = 0.0f;
 			o[1] = -2.0f;
 			continue;
 		}
+		if ( s < 0 )
+			return s;
 		float best = reach;
 		int owner = -1;
 		if ( t->seed[2 * s] != FLT_MAX )
@@ -1974,10 +1980,10 @@ RN_API int rn_box_clear( int handle, const float* in, int ignore, float* out )
 			const float p[3] = { in[0] + lx * cy + lz * sy, base, in[2] - lx * sy + lz * cy };
 			const rnTile* t = NULL;
 			const int s = spanAt( m, p, &t );
-			if ( s < -1 )
-				return s;
-			if ( s < 0 )
+			if ( s == RN_NO_SPAN )
 				return 1;
+			if ( s < 0 )
+				return s;
 			if ( margin > 0.0f && t->seed[2 * s] != FLT_MAX )
 			{
 				const float dx = t->seed[2 * s] - p[0], dz = t->seed[2 * s + 1] - p[2];

@@ -77,7 +77,8 @@ non-finite numbers, coordinates beyond 1e5, non-positive sizes, non-unit quatern
 malformed shape records, index ranges, counts and handles. Rejections throw `NavigationInputError` (with the
 operation and a code); nothing is left half-changed. Limits (`NAVIGATION_LIMITS`): 32 navmeshes per engine, 1024
 tiles per world, 64 floor pieces, 63 obstacles of up to 32 shapes (hulls of up to 64 points), 2^18 floor vertices
-and triangles per piece, 2^22 cells per padded tile, 65536 points per batch, 1024 path points. Memory is the WASM
+and triangles per piece, 2^22 cells per padded tile, 65536 points per batch, 1024 path points, agent headroom of
+at most 255 cell heights (Recast's compact spans hold 8-bit clearances). Memory is the WASM
 heap's high-water mark (`engine.memoryBytes`); creating and disposing navmeshes keeps it flat (tested over 1000
 cycles). A failed instantiation rejects `loadNavigationEngine`.
 

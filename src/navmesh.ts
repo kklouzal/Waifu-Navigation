@@ -28,7 +28,7 @@ export interface NavMeshConfig {
   cellSize?: number;
   /** Vertical cell size (m); default 0.02. */
   cellHeight?: number;
-  /** Headroom an agent needs (m): the tallest supported agent; default 2.6. */
+  /** Headroom an agent needs (m): the tallest supported agent, at most 255 cell heights; default 2.6. */
   agentHeight?: number;
   /** Step an agent climbs (m); default 0.2. */
   agentClimb?: number;

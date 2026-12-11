@@ -508,3 +508,40 @@ test("floor pieces stream in and out by region", async () => {
   assert.equal(nav.nearest([5, 0, 0], { radius: 0.2 }), null, "no floor there any more");
   nav.dispose();
 });
+
+test("a tile too tall for its heightfield is a limit error in wall distance and box queries, not missing floor", async () => {
+  const e = await engine();
+  const config: NavMeshConfig = { cellHeight: 0.005, agentHeight: 1.2, world: { min: [-4, -4], max: [4, 4] } };
+  const low = floorRect(-1, -1, 1, 1, 0);
+  const high = floorRect(-1, -1, 1, 1, 50);
+  const box = { center: [0, 0.1, 0] as Vec3, yaw: 0, half: [0.1, 0.1, 0.1] as Vec3 };
+  // 50 m between two floors of one tile at 5 mm cells: beyond the 8000-cell heightfield limit.
+  const tall = e.createNavMesh(config);
+  tall.setFloor("low", low.vertices, low.indices);
+  tall.setFloor("high", high.vertices, high.indices);
+  rejects(() => tall.wallDistance([0, 0, 0]), -1);
+  rejects(() => tall.boxClear(box), -1);
+  rejects(() => tall.prepare(0.2), -1);
+  tall.dispose();
+  // Control: one floor, same configuration.
+  const one = e.createNavMesh(config);
+  one.setFloor("low", low.vertices, low.indices);
+  const wall = one.wallDistance([0, 0, 0]);
+  assert.equal(wall.nearest, "edge");
+  assert.ok(Math.abs(wall.distance - one.wallReach) < 1e-6, `wall ${wall.distance} vs reach ${one.wallReach}`);
+  assert.deepEqual(one.boxClear(box), { clear: true, reason: "clear", obstacle: null });
+  assert.equal(one.findPath([-0.5, 0, 0], [0.5, 0, 0], { radius: 0.2 }).status, "success");
+  one.dispose();
+});
+
+test("agent headroom beyond 255 cell heights is rejected (compact spans hold 8-bit clearances)", async () => {
+  const e = await engine();
+  rejects(() => e.createNavMesh({ cellHeight: 0.01, agentHeight: 2.6 }), -5);
+  rejects(() => e.createNavMesh({ cellHeight: 0.005, agentHeight: 1.3 }), -5);
+  const nav = e.createNavMesh({ cellHeight: 0.01, agentHeight: 2.5, world: { min: [-4, -4], max: [4, 4] } });
+  const floor = floorRect(-1, -1, 1, 1, 0);
+  nav.setFloor("floor", floor.vertices, floor.indices);
+  assert.equal(nav.wallDistance([0, 0, 0]).nearest, "edge");
+  assert.equal(nav.findPath([-0.5, 0, 0], [0.5, 0, 0], { radius: 0.2 }).status, "success");
+  nav.dispose();
+});
