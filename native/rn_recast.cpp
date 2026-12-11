@@ -6,13 +6,16 @@
 //   out of range, counts over the limits below and malformed shape records return a negative error code.
 //   Recast and Detour do not validate their input (a NaN vertex or an out-of-range triangle index reads out
 //   of bounds), so no caller value reaches them unchecked.
-// * The walkable floor is given as triangles and rasterised once into a compact heightfield, with each
-//   floor cell's nearest floor edge. Obstacles are not rasterised: they are volumes (oriented boxes,
-//   vertical cylinders, convex point hulls) whose exact planar distance to each floor cell is computed.
-// * Agent radius: each query names a radius, rounded up to a class (a multiple of radiusStep). A class has
-//   its own Detour mesh of the floor cells at least the class radius (plus a margin) from every floor edge
-//   and obstacle, built on the class's first query (or rn_build) from the shared heightfield, and kept until
-//   the floor or an obstacle changes; at most RN_MAX_CLASSES classes are kept (least recently used goes).
+// * The world is a fixed rectangle cut into square tiles (Detour's tiled navmesh). Walkable floor pieces
+//   (triangles, by id) are rasterised per tile into a compact heightfield padded by a border, with each floor
+//   cell's nearest floor edge; tiles are built for the floor they hold, so pieces can be added and removed
+//   (regions streamed in and out). Obstacles are not rasterised: they are volumes (oriented boxes, vertical
+//   cylinders, convex point hulls) whose exact planar distance to each floor cell is computed.
+// * Agent radius: each query names a radius, rounded up to a class (a multiple of radiusStep). A class is a
+//   tiled Detour mesh of the floor at least the class radius (plus a margin) from every floor edge and
+//   obstacle, built from the shared tile heightfields on the class's first use. A change (floor piece or
+//   obstacle) marks only the tiles it can affect; a class rebuilds those tiles at its next use. At most
+//   RN_MAX_CLASSES classes are kept (least recently used goes).
 // * A query may ignore one obstacle (walking up to a seat). Cells kept out only by one obstacle (their
 //   clearance without it is enough) become polygons of their own with area RN_AREA_OWNED and the obstacle's
 //   slot + 1 in their flags; the query filter admits them only when that obstacle is ignored.
@@ -47,6 +50,8 @@
 
 // Limits.
 #define RN_MAX_NAVMESHES 32
+#define RN_MAX_TILES 1024
+#define RN_MAX_FLOORS 64
 #define RN_MAX_CLASSES 4
 #define RN_MAX_OBSTACLES 63
 #define RN_MAX_SHAPES 32
@@ -61,7 +66,7 @@
 #define RN_MAX_BATCH 65536
 #define RN_QUERY_NODES 8192
 
-#define RN_CONFIG_FLOATS 14
+#define RN_CONFIG_FLOATS 19
 #define RN_STATS_FLOATS 16
 #define RN_PATH_HEADER 12
 
@@ -107,36 +112,56 @@ struct rnConfig
 	float cs, ch, agentHeight, agentClimb, maxSlope;
 	float radiusStep, radiusMax, margin;
 	float edgeMaxError, edgeMaxLen, detailSampleDist, detailSampleMaxError;
-	int partition, minRegionArea;
+	int partition, minRegionArea, tileCells;
+	float worldMin[2], worldMax[2];
 };
 
-// A radius class's Detour mesh (nav == NULL when built empty).
+// A walkable floor piece (triangles).
+struct rnFloor
+{
+	int used;
+	float* verts;
+	int nverts;
+	int* tris;
+	int ntris;
+	float bmin[3], bmax[3];
+};
+
+// A tile's shared floor data: the padded compact heightfield and per span: walkable flag, cell index, nearest
+// floor-edge point (x, z; FLT_MAX: none). chf == NULL with built set: no floor span in the tile.
+struct rnTile
+{
+	unsigned int version; // bumped by every change that can affect the tile
+	int hasFloor;         // some floor piece overlaps the tile's own (unpadded) area
+	int built;
+	rcCompactHeightfield* chf;
+	unsigned char* walk;
+	int* spanCell;
+	float* seed;
+};
+
+// A radius class: a tiled Detour mesh and the tile versions it was built from.
 struct rnClass
 {
 	int used;
-	int built;
 	int index; // radius = index * radiusStep
 	unsigned int lastUse;
+	unsigned int builtVersion; // the navmesh version when every tile was last brought up to date
 	dtNavMesh* nav;
 	dtNavMeshQuery* query;
+	unsigned int* tileVersion; // per tile; 0: never built
 };
 
 struct rnNavmesh
 {
 	rnConfig cfg;
-	float* verts;
-	int nverts;
-	int* tris;
-	int ntris;
+	int tilesX, tilesZ, border;
+	float tileSize; // m
+	rnFloor floors[RN_MAX_FLOORS];
 	rnObstacle obstacles[RN_MAX_OBSTACLES];
-	// Floor products (valid while floorBuilt): the compact heightfield (no heightfield when the floor is
-	// empty) and per span: walkable flag, the cell index, the nearest floor-edge point (x, z; FLT_MAX: none).
-	int floorBuilt;
-	rcCompactHeightfield* chf;
-	unsigned char* walk;
-	int* spanCell;
-	float* seed;
+	rnTile* tiles;
 	rnClass classes[RN_MAX_CLASSES];
+	unsigned int version;
 	unsigned int clock;
 	float stats[RN_STATS_FLOATS];
 };
@@ -475,40 +500,79 @@ static int parseShape( const float* rec, int avail, rnShape* s, int* used )
 }
 
 // ------------------------------------------------------------------------------------------------
-// Lifetime
+// Lifetime and invalidation
 // ------------------------------------------------------------------------------------------------
 
 static void freeClass( rnClass* k )
 {
 	dtFreeNavMeshQuery( k->query );
 	dtFreeNavMesh( k->nav );
+	free( k->tileVersion );
 	memset( k, 0, sizeof( *k ) );
 }
 
-static void freeClasses( rnNavmesh* m )
+static void freeTileFloor( rnTile* t )
 {
-	for ( int i = 0; i < RN_MAX_CLASSES; ++i )
-		freeClass( &m->classes[i] );
+	rcFreeCompactHeightfield( t->chf );
+	free( t->walk );
+	free( t->spanCell );
+	free( t->seed );
+	t->chf = NULL;
+	t->walk = NULL;
+	t->spanCell = NULL;
+	t->seed = NULL;
+	t->built = 0;
 }
 
-// Frees the floor products and, since every class is built from them, the classes.
-static void freeFloor( rnNavmesh* m )
+// A tile's own area (x, z) and its padded area (the heightfield, border included).
+static void tileRect( const rnNavmesh* m, int tx, int tz, float pad, float* bmin, float* bmax )
 {
-	freeClasses( m );
-	rcFreeCompactHeightfield( m->chf );
-	m->chf = NULL;
-	free( m->walk );
-	m->walk = NULL;
-	free( m->spanCell );
-	m->spanCell = NULL;
-	free( m->seed );
-	m->seed = NULL;
-	m->floorBuilt = 0;
+	bmin[0] = m->cfg.worldMin[0] + tx * m->tileSize - pad;
+	bmin[1] = m->cfg.worldMin[1] + tz * m->tileSize - pad;
+	bmax[0] = m->cfg.worldMin[0] + ( tx + 1 ) * m->tileSize + pad;
+	bmax[1] = m->cfg.worldMin[1] + ( tz + 1 ) * m->tileSize + pad;
+}
+
+static int rectsOverlap( const float* amin, const float* amax, const float* bmin, const float* bmax )
+{
+	return amin[0] <= bmax[0] && amax[0] >= bmin[0] && amin[1] <= bmax[1] && amax[1] >= bmin[1];
+}
+
+// Marks the tiles whose padded area overlaps the rectangle (x, z) as changed; with `floor`, also drops their
+// heightfields and recomputes whether they hold floor.
+static void touchTiles( rnNavmesh* m, const float* rmin, const float* rmax, int floor )
+{
+	const float pad = m->border * m->cfg.cs;
+	++m->version;
+	for ( int tz = 0; tz < m->tilesZ; ++tz )
+	{
+		for ( int tx = 0; tx < m->tilesX; ++tx )
+		{
+			float bmin[2], bmax[2];
+			tileRect( m, tx, tz, pad, bmin, bmax );
+			if ( !rectsOverlap( bmin, bmax, rmin, rmax ) )
+				continue;
+			rnTile* t = &m->tiles[tx + tz * m->tilesX];
+			t->version = m->version;
+			if ( !floor )
+				continue;
+			freeTileFloor( t );
+			tileRect( m, tx, tz, 0.0f, bmin, bmax );
+			t->hasFloor = 0;
+			for ( int f = 0; f < RN_MAX_FLOORS && !t->hasFloor; ++f )
+			{
+				const rnFloor* p = &m->floors[f];
+				const float pmin[2] = { p->bmin[0], p->bmin[2] }, pmax[2] = { p->bmax[0], p->bmax[2] };
+				t->hasFloor = p->used && rectsOverlap( bmin, bmax, pmin, pmax );
+			}
+		}
+	}
 }
 
 // config: cellSize, cellHeight, agentHeight, agentClimb, maxSlopeDeg, radiusStep, radiusMax, clearanceMargin,
 // edgeMaxError (cells), edgeMaxLen (m, 0 = none), detailSampleDist (m, >= cellSize), detailSampleMaxError (m),
-// partition (0 watershed, 1 monotone, 2 layers), minRegionArea (cells). Returns a handle (>= 1) or an error.
+// partition (0 watershed, 1 monotone, 2 layers), minRegionArea (cells), tileCells, world min x z, world max x z.
+// Returns a handle (>= 1) or an error.
 RN_API int rn_create( const float* config, int count )
 {
 	if ( config == NULL || count != RN_CONFIG_FLOATS )
@@ -530,6 +594,11 @@ RN_API int rn_create( const float* config, int count )
 	c.detailSampleMaxError = config[11];
 	c.partition = recordInt( config[12], 0, 2 );
 	c.minRegionArea = recordInt( config[13], 0, 1 << 20 );
+	c.tileCells = recordInt( config[14], 16, 1024 );
+	c.worldMin[0] = config[15];
+	c.worldMin[1] = config[16];
+	c.worldMax[0] = config[17];
+	c.worldMax[1] = config[18];
 	if ( !( c.cs >= 0.005f && c.cs <= 1.0f ) || !( c.ch >= 0.005f && c.ch <= 1.0f ) )
 		return RN_ERR_PARAM;
 	if ( !( c.agentHeight >= 2.0f * c.ch && c.agentHeight <= 20.0f ) || !( c.agentClimb >= 0.0f && c.agentClimb < c.agentHeight ) )
@@ -544,8 +613,18 @@ RN_API int rn_create( const float* config, int count )
 	// never fills the polygon hull and triangulateHull loops until memory runs out: at least a cell is required.
 	if ( !( c.edgeMaxLen >= 0.0f && c.edgeMaxLen <= 1000.0f ) || !( c.detailSampleDist >= c.cs && c.detailSampleDist <= 100.0f ) )
 		return RN_ERR_PARAM;
-	if ( !( c.detailSampleMaxError >= 0.0f && c.detailSampleMaxError <= 100.0f ) || c.partition < 0 || c.minRegionArea < 0 )
+	if ( !( c.detailSampleMaxError >= 0.0f && c.detailSampleMaxError <= 100.0f ) || c.partition < 0 || c.minRegionArea < 0 || c.tileCells < 0 )
 		return RN_ERR_PARAM;
+	if ( !inCoordRange( c.worldMin, 2 ) || !inCoordRange( c.worldMax, 2 ) || !( c.worldMax[0] > c.worldMin[0] && c.worldMax[1] > c.worldMin[1] ) )
+		return RN_ERR_PARAM;
+	// Border cells around each tile: the clearance classification of a tile's cells sees every floor edge and
+	// obstacle within radiusMax + margin, and the padded edge (where the heightfield ends) stays further away.
+	const int border = (int)ceilf( ( c.radiusMax + c.margin ) / c.cs ) + 3;
+	const float tileSize = c.tileCells * c.cs;
+	const double tilesX = ceil( ( c.worldMax[0] - c.worldMin[0] ) / tileSize ), tilesZ = ceil( ( c.worldMax[1] - c.worldMin[1] ) / tileSize );
+	const double padded = (double)( c.tileCells + 2 * border );
+	if ( tilesX * tilesZ > RN_MAX_TILES || padded * padded > RN_MAX_CELLS )
+		return RN_ERR_LIMIT;
 	int slot = -1;
 	for ( int i = 0; i < RN_MAX_NAVMESHES; ++i )
 	{
@@ -561,6 +640,19 @@ RN_API int rn_create( const float* config, int count )
 	if ( m == NULL )
 		return RN_ERR_MEMORY;
 	m->cfg = c;
+	m->tilesX = (int)tilesX;
+	m->tilesZ = (int)tilesZ;
+	m->border = border;
+	m->tileSize = tileSize;
+	m->version = 1;
+	m->tiles = (rnTile*)calloc( m->tilesX * m->tilesZ, sizeof( rnTile ) );
+	if ( m->tiles == NULL )
+	{
+		free( m );
+		return RN_ERR_MEMORY;
+	}
+	for ( int i = 0; i < m->tilesX * m->tilesZ; ++i )
+		m->tiles[i].version = 1;
 	g_meshes[slot] = m;
 	return slot + 1;
 }
@@ -570,24 +662,39 @@ RN_API int rn_destroy( int handle )
 	rnNavmesh* m = meshOf( handle );
 	if ( m == NULL )
 		return RN_ERR_HANDLE;
-	freeFloor( m );
+	for ( int i = 0; i < RN_MAX_CLASSES; ++i )
+		freeClass( &m->classes[i] );
+	for ( int i = 0; i < m->tilesX * m->tilesZ; ++i )
+		freeTileFloor( &m->tiles[i] );
+	free( m->tiles );
 	for ( int i = 0; i < RN_MAX_OBSTACLES; ++i )
 		free( m->obstacles[i].shapes );
-	free( m->verts );
-	free( m->tris );
+	for ( int i = 0; i < RN_MAX_FLOORS; ++i )
+	{
+		free( m->floors[i].verts );
+		free( m->floors[i].tris );
+	}
 	free( m );
 	g_meshes[handle - 1] = NULL;
 	return 0;
 }
 
-// Replaces the walkable floor: nverts xyz vertices and ntris index triples. Empty is allowed (an empty
-// navmesh). 0 or an error; nothing changes on error.
-RN_API int rn_set_floor( int handle, const float* verts, int nverts, const int* tris, int ntris )
+static void floorRect2( const rnFloor* p, float* rmin, float* rmax )
+{
+	rmin[0] = p->bmin[0];
+	rmin[1] = p->bmin[2];
+	rmax[0] = p->bmax[0];
+	rmax[1] = p->bmax[2];
+}
+
+// Sets (adds or replaces) floor piece `slot`: nverts xyz vertices (inside the world bounds) and ntris index
+// triples. 0 or an error; nothing changes on error. The tiles the old and new piece overlap are rebuilt.
+RN_API int rn_set_floor( int handle, int slot, const float* verts, int nverts, const int* tris, int ntris )
 {
 	rnNavmesh* m = meshOf( handle );
-	if ( m == NULL )
+	if ( m == NULL || slot < 0 || slot >= RN_MAX_FLOORS )
 		return RN_ERR_HANDLE;
-	if ( nverts < 0 || ntris < 0 || ( nverts > 0 && verts == NULL ) || ( ntris > 0 && tris == NULL ) )
+	if ( nverts < 1 || ntris < 1 || verts == NULL || tris == NULL )
 		return RN_ERR_PARAM;
 	if ( nverts > RN_MAX_FLOOR_VERTS || ntris > RN_MAX_FLOOR_TRIS )
 		return RN_ERR_LIMIT;
@@ -595,34 +702,69 @@ RN_API int rn_set_floor( int handle, const float* verts, int nverts, const int* 
 		return RN_ERR_NONFINITE;
 	if ( !inCoordRange( verts, 3 * nverts ) )
 		return RN_ERR_PARAM;
+	for ( int i = 0; i < nverts; ++i )
+	{
+		const float* v = verts + 3 * i;
+		if ( v[0] < m->cfg.worldMin[0] || v[0] > m->cfg.worldMax[0] || v[2] < m->cfg.worldMin[1] || v[2] > m->cfg.worldMax[1] )
+			return RN_ERR_PARAM;
+	}
 	for ( int i = 0; i < 3 * ntris; ++i )
 	{
 		if ( tris[i] < 0 || tris[i] >= nverts )
 			return RN_ERR_PARAM;
 	}
-	float* v = NULL;
-	int* t = NULL;
-	if ( ntris > 0 )
+	float* v = (float*)malloc( sizeof( float ) * 3 * nverts );
+	int* t = (int*)malloc( sizeof( int ) * 3 * ntris );
+	if ( v == NULL || t == NULL )
 	{
-		v = (float*)malloc( sizeof( float ) * 3 * nverts );
-		t = (int*)malloc( sizeof( int ) * 3 * ntris );
-		if ( v == NULL || t == NULL )
-		{
-			free( v );
-			free( t );
-			return RN_ERR_MEMORY;
-		}
-		memcpy( v, verts, sizeof( float ) * 3 * nverts );
-		memcpy( t, tris, sizeof( int ) * 3 * ntris );
+		free( v );
+		free( t );
+		return RN_ERR_MEMORY;
 	}
-	freeFloor( m );
-	free( m->verts );
-	free( m->tris );
-	m->verts = v;
-	m->tris = t;
-	m->nverts = ntris > 0 ? nverts : 0;
-	m->ntris = ntris;
+	memcpy( v, verts, sizeof( float ) * 3 * nverts );
+	memcpy( t, tris, sizeof( int ) * 3 * ntris );
+	rnFloor* p = &m->floors[slot];
+	float omin[2], omax[2];
+	const int had = p->used;
+	if ( had )
+		floorRect2( p, omin, omax );
+	free( p->verts );
+	free( p->tris );
+	p->verts = v;
+	p->tris = t;
+	p->nverts = nverts;
+	p->ntris = ntris;
+	p->used = 1;
+	rcCalcBounds( v, nverts, p->bmin, p->bmax );
+	float rmin[2], rmax[2];
+	floorRect2( p, rmin, rmax );
+	if ( had )
+		touchTiles( m, omin, omax, 1 );
+	touchTiles( m, rmin, rmax, 1 );
 	return 0;
+}
+
+RN_API int rn_remove_floor( int handle, int slot )
+{
+	rnNavmesh* m = meshOf( handle );
+	if ( m == NULL || slot < 0 || slot >= RN_MAX_FLOORS || !m->floors[slot].used )
+		return RN_ERR_HANDLE;
+	rnFloor* p = &m->floors[slot];
+	float rmin[2], rmax[2];
+	floorRect2( p, rmin, rmax );
+	free( p->verts );
+	free( p->tris );
+	memset( p, 0, sizeof( *p ) );
+	touchTiles( m, rmin, rmax, 1 );
+	return 0;
+}
+
+// Marks the tiles an obstacle's footprint can affect (its bounds grown by the largest clearance).
+static void touchObstacle( rnNavmesh* m, const rnObstacle* o )
+{
+	const float reach = m->cfg.radiusMax + m->cfg.margin + m->cfg.cs;
+	const float rmin[2] = { o->bmin[0] - reach, o->bmin[1] - reach }, rmax[2] = { o->bmax[0] + reach, o->bmax[1] + reach };
+	touchTiles( m, rmin, rmax, 0 );
 }
 
 // Sets (adds or replaces) obstacle `slot` from shape records (see parseShape): box [1, cx cy cz, qx qy qz qw,
@@ -661,6 +803,8 @@ RN_API int rn_set_obstacle( int handle, int slot, const float* records, int coun
 		++n;
 	}
 	rnObstacle* o = &m->obstacles[slot];
+	if ( o->used )
+		touchObstacle( m, o );
 	free( o->shapes );
 	o->shapes = shapes;
 	o->nshapes = n;
@@ -674,7 +818,7 @@ RN_API int rn_set_obstacle( int handle, int slot, const float* records, int coun
 		o->bmax[0] = fmaxf( o->bmax[0], shapes[i].bmax[0] );
 		o->bmax[1] = fmaxf( o->bmax[1], shapes[i].bmax[1] );
 	}
-	freeClasses( m );
+	touchObstacle( m, o );
 	return 0;
 }
 
@@ -686,9 +830,9 @@ RN_API int rn_remove_obstacle( int handle, int slot )
 	rnObstacle* o = &m->obstacles[slot];
 	if ( !o->used )
 		return RN_ERR_HANDLE;
+	touchObstacle( m, o );
 	free( o->shapes );
 	memset( o, 0, sizeof( *o ) );
-	freeClasses( m );
 	return 0;
 }
 
@@ -698,9 +842,7 @@ RN_API int rn_remove_obstacle( int handle, int slot )
 
 // Nearest floor edge per walkable span (dead reckoning: each span takes its neighbours' nearest edge point
 // when it is nearer, in a forward and a backward raster pass, twice). An edge point is the centre of a span
-// with a side that has no walkable neighbour. Recast's ledge filter drops the floor's rim cells (past the rim is
-// a drop), so floor edges are located conservatively: up to two cells inside the true edge, never more than
-// three quarters of a cell outside it.
+// with a side that has no walkable neighbour; edges are located to within half a cell.
 static void edgeSeeds( const rcCompactHeightfield& chf, const unsigned char* walk, float* seed )
 {
 	const int w = chf.width, h = chf.height;
@@ -810,48 +952,74 @@ public:
 	rnContext() : rcContext( false ) {}
 };
 
-// Rasterises the floor into the shared compact heightfield and its edge field. 0 or an error (nothing kept).
-static int buildFloor( rnNavmesh* m )
+// Rasterises the floor pieces overlapping tile t's padded area into its compact heightfield and edge field.
+// 0 or an error (nothing kept).
+static int buildTileFloor( rnNavmesh* m, int ti )
 {
 	const rnConfig* c = &m->cfg;
-	freeFloor( m );
-	if ( m->ntris == 0 )
+	rnTile* t = &m->tiles[ti];
+	freeTileFloor( t );
+	const int tx = ti % m->tilesX, tz = ti / m->tilesX;
+	float rmin[2], rmax[2];
+	tileRect( m, tx, tz, m->border * c->cs, rmin, rmax );
+	float ymin = FLT_MAX, ymax = -FLT_MAX;
+	for ( int f = 0; f < RN_MAX_FLOORS; ++f )
 	{
-		m->floorBuilt = 1;
-		return 0;
+		const rnFloor* p = &m->floors[f];
+		float pmin[2], pmax[2];
+		if ( !p->used )
+			continue;
+		floorRect2( p, pmin, pmax );
+		if ( !rectsOverlap( rmin, rmax, pmin, pmax ) )
+			continue;
+		ymin = fminf( ymin, p->bmin[1] );
+		ymax = fmaxf( ymax, p->bmax[1] );
 	}
-	rnContext ctx;
-	float bmin[3], bmax[3];
-	rcCalcBounds( m->verts, m->nverts, bmin, bmax );
-	// One cell of padding so floor edges have an outside neighbour column.
-	bmin[0] -= c->cs;
-	bmin[2] -= c->cs;
-	bmax[0] += c->cs;
-	bmax[2] += c->cs;
-	bmax[1] += c->agentHeight;
-	const double gw = ( bmax[0] - bmin[0] ) / c->cs + 0.5, gh = ( bmax[2] - bmin[2] ) / c->cs + 0.5;
-	if ( gw * gh > (double)RN_MAX_CELLS || ( bmax[1] - bmin[1] ) / c->ch > 8000.0f )
+	t->built = 1;
+	if ( ymin > ymax )
+		return 0;
+	const float bmin[3] = { rmin[0], ymin - c->ch, rmin[1] }, bmax[3] = { rmax[0], ymax + c->agentHeight, rmax[1] };
+	if ( ( bmax[1] - bmin[1] ) / c->ch > 8000.0f )
+	{
+		t->built = 0;
 		return RN_ERR_LIMIT;
+	}
+	const int size = c->tileCells + 2 * m->border;
 	const int walkableHeight = (int)ceilf( c->agentHeight / c->ch );
 	const int walkableClimb = (int)floorf( c->agentClimb / c->ch );
+	rnContext ctx;
 	int err = 0;
 	rcHeightfield* hf = rcAllocHeightfield();
-	unsigned char* triAreas = (unsigned char*)calloc( m->ntris, 1 );
 	rcCompactHeightfield* chf = rcAllocCompactHeightfield();
-	unsigned char* walk = NULL;
-	int* spanCell = NULL;
-	float* seed = NULL;
-	int nspans = 0;
-	if ( hf == NULL || triAreas == NULL || chf == NULL || !rcCreateHeightfield( &ctx, *hf, (int)gw, (int)gh, bmin, bmax, c->cs, c->ch ) )
+	unsigned char* triAreas = NULL;
+	if ( hf == NULL || chf == NULL || !rcCreateHeightfield( &ctx, *hf, size, size, bmin, bmax, c->cs, c->ch ) )
 	{
 		err = RN_ERR_MEMORY;
 		goto done;
 	}
-	rcMarkWalkableTriangles( &ctx, c->maxSlope, m->verts, m->nverts, m->tris, m->ntris, triAreas );
-	if ( !rcRasterizeTriangles( &ctx, m->verts, m->nverts, m->tris, triAreas, m->ntris, *hf, walkableClimb ) )
+	for ( int f = 0; f < RN_MAX_FLOORS; ++f )
 	{
-		err = RN_ERR_MEMORY;
-		goto done;
+		const rnFloor* p = &m->floors[f];
+		float pmin[2], pmax[2];
+		if ( !p->used )
+			continue;
+		floorRect2( p, pmin, pmax );
+		if ( !rectsOverlap( rmin, rmax, pmin, pmax ) )
+			continue;
+		triAreas = (unsigned char*)calloc( p->ntris, 1 );
+		if ( triAreas == NULL )
+		{
+			err = RN_ERR_MEMORY;
+			goto done;
+		}
+		rcMarkWalkableTriangles( &ctx, c->maxSlope, p->verts, p->nverts, p->tris, p->ntris, triAreas );
+		if ( !rcRasterizeTriangles( &ctx, p->verts, p->nverts, p->tris, triAreas, p->ntris, *hf, walkableClimb ) )
+		{
+			err = RN_ERR_MEMORY;
+			goto done;
+		}
+		free( triAreas );
+		triAreas = NULL;
 	}
 	rcFilterLowHangingWalkableObstacles( &ctx, walkableClimb, *hf );
 	rcFilterLedgeSpans( &ctx, walkableHeight, walkableClimb, *hf );
@@ -861,66 +1029,60 @@ static int buildFloor( rnNavmesh* m )
 		err = RN_ERR_MEMORY;
 		goto done;
 	}
-	nspans = chf->spanCount;
-	walk = (unsigned char*)malloc( nspans > 0 ? nspans : 1 );
-	spanCell = (int*)malloc( sizeof( int ) * ( nspans > 0 ? nspans : 1 ) );
-	seed = (float*)malloc( sizeof( float ) * 2 * ( nspans > 0 ? nspans : 1 ) );
-	if ( walk == NULL || spanCell == NULL || seed == NULL )
 	{
-		err = RN_ERR_MEMORY;
-		goto done;
-	}
-	for ( int z = 0; z < chf->height; ++z )
-	{
-		for ( int x = 0; x < chf->width; ++x )
+		const int nspans = chf->spanCount;
+		const int alloc = nspans > 0 ? nspans : 1;
+		t->walk = (unsigned char*)malloc( alloc );
+		t->spanCell = (int*)malloc( sizeof( int ) * alloc );
+		t->seed = (float*)malloc( sizeof( float ) * 2 * alloc );
+		if ( t->walk == NULL || t->spanCell == NULL || t->seed == NULL )
 		{
-			const rcCompactCell& cell = chf->cells[x + z * chf->width];
-			for ( int i = (int)cell.index, ni = (int)( cell.index + cell.count ); i < ni; ++i )
+			err = RN_ERR_MEMORY;
+			goto done;
+		}
+		for ( int z = 0; z < chf->height; ++z )
+		{
+			for ( int x = 0; x < chf->width; ++x )
 			{
-				walk[i] = chf->areas[i] != RC_NULL_AREA ? 1 : 0;
-				spanCell[i] = x + z * chf->width;
+				const rcCompactCell& cell = chf->cells[x + z * chf->width];
+				for ( int i = (int)cell.index, ni = (int)( cell.index + cell.count ); i < ni; ++i )
+				{
+					t->walk[i] = chf->areas[i] != RC_NULL_AREA ? 1 : 0;
+					t->spanCell[i] = x + z * chf->width;
+				}
 			}
 		}
+		edgeSeeds( *chf, t->walk, t->seed );
 	}
-	edgeSeeds( *chf, walk, seed );
 done:
 	rcFreeHeightField( hf );
 	free( triAreas );
 	if ( err )
 	{
 		rcFreeCompactHeightfield( chf );
-		free( walk );
-		free( spanCell );
-		free( seed );
+		freeTileFloor( t );
 		return err;
 	}
-	m->chf = chf;
-	m->walk = walk;
-	m->spanCell = spanCell;
-	m->seed = seed;
-	m->floorBuilt = 1;
+	t->chf = chf;
 	return 0;
 }
 
-// Builds a radius class's Detour mesh from the shared heightfield: floor cells at least radius + margin from
-// every floor edge and obstacle are RN_AREA_CLEAR; cells nearer than that to exactly one obstacle (their
-// clearance without it is enough) are RN_AREA_OWNED, split into regions per obstacle; the rest are dropped.
-// Fills k->nav and k->query (both NULL when nothing is walkable) and m->stats. 0 or an error.
-static int buildClass( rnNavmesh* m, rnClass* k, double floorMs )
+// Detour tile data for class k from tile ti's heightfield: floor cells at least radius + margin from every
+// floor edge and obstacle are RN_AREA_CLEAR; cells nearer than that to exactly one obstacle (their clearance
+// without it is enough) are RN_AREA_OWNED, split into regions per obstacle; the rest are dropped. *data is
+// NULL when the tile has no polygon. Adds the stage times to m->stats. 0 or an error.
+static int buildClassTile( rnNavmesh* m, const rnClass* k, int ti, unsigned char** data, int* dataSize )
 {
 	const rnConfig* c = &m->cfg;
-	rcCompactHeightfield* chf = m->chf;
+	const rnTile* tile = &m->tiles[ti];
+	rcCompactHeightfield* chf = tile->chf;
+	*data = NULL;
+	*dataSize = 0;
+	if ( chf == NULL )
+		return 0;
 	const float radius = k->index * c->radiusStep;
 	const float need = radius + c->margin;
 	const double t0 = emscripten_get_now();
-	memset( m->stats, 0, sizeof( m->stats ) );
-	m->stats[1] = (float)floorMs;
-	m->stats[15] = radius;
-	if ( chf == NULL )
-	{
-		k->built = 1;
-		return 0;
-	}
 	rnContext ctx;
 	const int nspans = chf->spanCount;
 	const int alloc = nspans > 0 ? nspans : 1;
@@ -938,10 +1100,6 @@ static int buildClass( rnNavmesh* m, rnClass* k, double floorMs )
 	rcPolyMesh* pmesh = NULL;
 	rcPolyMeshDetail* dmesh = NULL;
 	unsigned short* polyFlags = NULL;
-	unsigned char* navData = NULL;
-	int navDataSize = 0;
-	dtNavMesh* nav = NULL;
-	dtNavMeshQuery* query = NULL;
 	int nregions = 0;
 	double t1 = t0, t2 = t0, t3 = t0, t4 = t0, t5 = t0;
 	if ( d1 == NULL || d2 == NULL || o1 == NULL || keys == NULL || newReg == NULL || stack == NULL || regKey == NULL )
@@ -951,9 +1109,9 @@ static int buildClass( rnNavmesh* m, rnClass* k, double floorMs )
 	}
 	for ( int i = 0; i < nspans; ++i )
 	{
-		const int x = m->spanCell[i] % w, z = m->spanCell[i] / w;
+		const int x = tile->spanCell[i] % w, z = tile->spanCell[i] / w;
 		const float px = chf->bmin[0] + ( x + 0.5f ) * cs, pz = chf->bmin[2] + ( z + 0.5f ) * cs;
-		const float sx = m->seed[2 * i], sz = m->seed[2 * i + 1];
+		const float sx = tile->seed[2 * i], sz = tile->seed[2 * i + 1];
 		d1[i] = sx == FLT_MAX ? FLT_MAX : sqrtf( ( sx - px ) * ( sx - px ) + ( sz - pz ) * ( sz - pz ) );
 		d2[i] = FLT_MAX;
 		o1[i] = -1;
@@ -983,7 +1141,7 @@ static int buildClass( rnNavmesh* m, rnClass* k, double floorMs )
 					const float px = chf->bmin[0] + ( x + 0.5f ) * cs, pz = chf->bmin[2] + ( z + 0.5f ) * cs;
 					for ( int i = (int)cell.index, ni = (int)( cell.index + cell.count ); i < ni; ++i )
 					{
-						if ( !m->walk[i] )
+						if ( !tile->walk[i] )
 							continue;
 						const float y = chf->bmin[1] + chf->spans[i].y * chf->ch;
 						float d = FLT_MAX;
@@ -1014,7 +1172,7 @@ static int buildClass( rnNavmesh* m, rnClass* k, double floorMs )
 	for ( int i = 0; i < nspans; ++i )
 	{
 		keys[i] = 0;
-		if ( !m->walk[i] )
+		if ( !tile->walk[i] )
 			chf->areas[i] = RC_NULL_AREA;
 		else if ( d1[i] >= need )
 			chf->areas[i] = RN_AREA_CLEAR;
@@ -1028,11 +1186,11 @@ static int buildClass( rnNavmesh* m, rnClass* k, double floorMs )
 	}
 	t1 = emscripten_get_now();
 
-	// Regions (by area), then split so each region has one owner: connected spans of one partition region and
-	// one owner become one region.
+	// Regions (by area; the border is painted as border regions), then split so each region has one owner:
+	// connected spans of one partition region and one owner become one region.
 	if ( c->partition == RN_PARTITION_WATERSHED )
 	{
-		if ( !rcBuildDistanceField( &ctx, *chf ) || !rcBuildRegions( &ctx, *chf, 0, c->minRegionArea, 0 ) )
+		if ( !rcBuildDistanceField( &ctx, *chf ) || !rcBuildRegions( &ctx, *chf, m->border, c->minRegionArea, 0 ) )
 		{
 			err = RN_ERR_MEMORY;
 			goto done;
@@ -1040,20 +1198,21 @@ static int buildClass( rnNavmesh* m, rnClass* k, double floorMs )
 	}
 	else if ( c->partition == RN_PARTITION_MONOTONE )
 	{
-		if ( !rcBuildRegionsMonotone( &ctx, *chf, 0, c->minRegionArea, 0 ) )
+		if ( !rcBuildRegionsMonotone( &ctx, *chf, m->border, c->minRegionArea, 0 ) )
 		{
 			err = RN_ERR_MEMORY;
 			goto done;
 		}
 	}
-	else if ( !rcBuildLayerRegions( &ctx, *chf, 0, c->minRegionArea ) )
+	else if ( !rcBuildLayerRegions( &ctx, *chf, m->border, c->minRegionArea ) )
 	{
 		err = RN_ERR_MEMORY;
 		goto done;
 	}
 	for ( int i = 0; i < nspans; ++i )
 	{
-		if ( chf->spans[i].reg == 0 || newReg[i] != 0 )
+		const unsigned short reg = chf->spans[i].reg;
+		if ( reg == 0 || ( reg & RC_BORDER_REG ) || newReg[i] != 0 )
 			continue;
 		if ( nregions + 1 >= RC_BORDER_REG )
 		{
@@ -1061,7 +1220,6 @@ static int buildClass( rnNavmesh* m, rnClass* k, double floorMs )
 			goto done;
 		}
 		const unsigned short id = (unsigned short)++nregions;
-		const unsigned short reg = chf->spans[i].reg;
 		const unsigned char key = keys[i];
 		regKey[id] = key;
 		int top = 0;
@@ -1070,7 +1228,7 @@ static int buildClass( rnNavmesh* m, rnClass* k, double floorMs )
 		while ( top > 0 )
 		{
 			const int si = stack[--top];
-			const int x = m->spanCell[si] % w, z = m->spanCell[si] / w;
+			const int x = tile->spanCell[si] % w, z = tile->spanCell[si] / w;
 			const rcCompactSpan& s = chf->spans[si];
 			for ( int dir = 0; dir < 4; ++dir )
 			{
@@ -1087,7 +1245,10 @@ static int buildClass( rnNavmesh* m, rnClass* k, double floorMs )
 		}
 	}
 	for ( int i = 0; i < nspans; ++i )
-		chf->spans[i].reg = newReg[i];
+	{
+		if ( !( chf->spans[i].reg & RC_BORDER_REG ) )
+			chf->spans[i].reg = newReg[i];
+	}
 	chf->maxRegions = (unsigned short)( nregions + 1 );
 	t2 = emscripten_get_now();
 
@@ -1101,7 +1262,7 @@ static int buildClass( rnNavmesh* m, rnClass* k, double floorMs )
 	if ( cset->nconts > 0 )
 	{
 		pmesh = rcAllocPolyMesh();
-		// rcBuildPolyMesh also fails past 0xfffe vertices: a floor too large for one mesh at this cell size.
+		// rcBuildPolyMesh also fails past 0xfffe vertices.
 		if ( pmesh == NULL || !rcBuildPolyMesh( &ctx, *cset, DT_VERTS_PER_POLYGON, *pmesh ) )
 		{
 			err = RN_ERR_BUILD;
@@ -1111,6 +1272,11 @@ static int buildClass( rnNavmesh* m, rnClass* k, double floorMs )
 	t4 = emscripten_get_now();
 	if ( pmesh != NULL && pmesh->npolys > 0 )
 	{
+		if ( pmesh->npolys > ( 1 << ( 22 - dtIlog2( dtNextPow2( (unsigned int)( m->tilesX * m->tilesZ ) ) ) ) ) )
+		{
+			err = RN_ERR_LIMIT;
+			goto done;
+		}
 		dmesh = rcAllocPolyMeshDetail();
 		if ( dmesh == NULL || !rcBuildPolyMeshDetail( &ctx, *pmesh, *chf, c->detailSampleDist, c->detailSampleMaxError, *dmesh ) )
 		{
@@ -1142,45 +1308,32 @@ static int buildClass( rnNavmesh* m, rnClass* k, double floorMs )
 		p.walkableHeight = c->agentHeight;
 		p.walkableRadius = radius;
 		p.walkableClimb = c->agentClimb;
+		p.tileX = ti % m->tilesX;
+		p.tileY = ti / m->tilesX;
+		p.tileLayer = 0;
 		rcVcopy( p.bmin, pmesh->bmin );
 		rcVcopy( p.bmax, pmesh->bmax );
 		p.cs = c->cs;
 		p.ch = c->ch;
 		p.buildBvTree = true;
-		if ( !dtCreateNavMeshData( &p, &navData, &navDataSize ) )
+		if ( !dtCreateNavMeshData( &p, data, dataSize ) )
 		{
 			err = RN_ERR_BUILD;
 			goto done;
 		}
-		nav = dtAllocNavMesh();
-		if ( nav == NULL || dtStatusFailed( nav->init( navData, navDataSize, DT_TILE_FREE_DATA ) ) )
-		{
-			dtFree( navData );
-			err = RN_ERR_MEMORY;
-			goto done;
-		}
-		query = dtAllocNavMeshQuery();
-		if ( query == NULL || dtStatusFailed( query->init( nav, RN_QUERY_NODES ) ) )
-		{
-			err = RN_ERR_MEMORY;
-			goto done;
-		}
+		m->stats[11] += (float)pmesh->npolys;
+		m->stats[12] += (float)pmesh->nverts;
+		m->stats[13] += (float)dmesh->ntris;
+		m->stats[14] += (float)*dataSize;
 	}
 	t5 = emscripten_get_now();
-	m->stats[0] = (float)( t5 - t0 + floorMs );
-	m->stats[2] = (float)( t1 - t0 );
-	m->stats[3] = (float)( t2 - t1 );
-	m->stats[4] = (float)( t3 - t2 );
-	m->stats[5] = (float)( t4 - t3 );
-	m->stats[6] = (float)( t5 - t4 );
-	m->stats[7] = (float)w;
-	m->stats[8] = (float)h;
-	m->stats[9] = (float)nspans;
-	m->stats[10] = (float)nregions;
-	m->stats[11] = pmesh ? (float)pmesh->npolys : 0.0f;
-	m->stats[12] = pmesh ? (float)pmesh->nverts : 0.0f;
-	m->stats[13] = dmesh ? (float)dmesh->ntris : 0.0f;
-	m->stats[14] = (float)navDataSize;
+	m->stats[2] += (float)( t1 - t0 );
+	m->stats[3] += (float)( t2 - t1 );
+	m->stats[4] += (float)( t3 - t2 );
+	m->stats[5] += (float)( t4 - t3 );
+	m->stats[6] += (float)( t5 - t4 );
+	m->stats[9] += (float)nspans;
+	m->stats[10] += (float)nregions;
 
 done:
 	free( d1 );
@@ -1194,20 +1347,62 @@ done:
 	rcFreeContourSet( cset );
 	rcFreePolyMesh( pmesh );
 	rcFreePolyMeshDetail( dmesh );
-	if ( err )
+	return err;
+}
+
+// Brings class k's tiles up to date: builds the stale tiles' heightfields, rebuilds the class tiles whose
+// version changed, and removes tiles that no longer hold floor. 0 or an error (the class is then freed).
+static int updateClass( rnNavmesh* m, rnClass* k )
+{
+	memset( m->stats, 0, sizeof( m->stats ) );
+	m->stats[15] = k->index * m->cfg.radiusStep;
+	for ( int ti = 0; ti < m->tilesX * m->tilesZ; ++ti )
+		m->stats[8] += m->tiles[ti].hasFloor ? 1.0f : 0.0f;
+	if ( k->builtVersion == m->version )
+		return 0;
+	const double t0 = emscripten_get_now();
+	double floorMs = 0.0;
+	int built = 0;
+	for ( int ti = 0; ti < m->tilesX * m->tilesZ; ++ti )
 	{
-		dtFreeNavMeshQuery( query );
-		dtFreeNavMesh( nav );
-		return err;
+		rnTile* t = &m->tiles[ti];
+		if ( k->tileVersion[ti] == t->version )
+			continue;
+		const dtTileRef old = k->nav->getTileRefAt( ti % m->tilesX, ti / m->tilesX, 0 );
+		if ( old != 0 )
+			k->nav->removeTile( old, NULL, NULL );
+		if ( t->hasFloor )
+		{
+			if ( !t->built )
+			{
+				const double f0 = emscripten_get_now();
+				const int err = buildTileFloor( m, ti );
+				floorMs += emscripten_get_now() - f0;
+				if ( err )
+					return err;
+			}
+			unsigned char* data = NULL;
+			int size = 0;
+			int err = buildClassTile( m, k, ti, &data, &size );
+			if ( err )
+				return err;
+			if ( data != NULL && dtStatusFailed( k->nav->addTile( data, size, DT_TILE_FREE_DATA, 0, NULL ) ) )
+			{
+				dtFree( data );
+				return RN_ERR_MEMORY;
+			}
+			++built;
+		}
+		k->tileVersion[ti] = t->version;
 	}
-	k->nav = nav;
-	k->query = query;
-	k->built = 1;
+	k->builtVersion = m->version;
+	m->stats[0] = (float)( emscripten_get_now() - t0 );
+	m->stats[1] = (float)floorMs;
+	m->stats[7] = (float)built;
 	return 0;
 }
 
-// The built class for a query radius (rounded up to a multiple of radiusStep), building the floor and the
-// class when needed; NULL with *err set on failure.
+// The up-to-date class for a query radius (rounded up to a multiple of radiusStep); NULL with *err set.
 static rnClass* classFor( rnNavmesh* m, float radius, int* err )
 {
 	*err = 0;
@@ -1220,16 +1415,6 @@ static rnClass* classFor( rnNavmesh* m, float radius, int* err )
 	{
 		*err = RN_ERR_PARAM;
 		return NULL;
-	}
-	double floorMs = 0.0;
-	if ( !m->floorBuilt )
-	{
-		// Before a class slot is claimed: building the floor frees every class.
-		const double t = emscripten_get_now();
-		*err = buildFloor( m );
-		floorMs = emscripten_get_now() - t;
-		if ( *err )
-			return NULL;
 	}
 	const int index = (int)ceilf( radius / m->cfg.radiusStep - 1.0e-4f );
 	rnClass* k = NULL;
@@ -1249,26 +1434,42 @@ static rnClass* classFor( rnNavmesh* m, float radius, int* err )
 				break;
 		}
 		freeClass( k );
+		const int ntiles = m->tilesX * m->tilesZ;
+		dtNavMeshParams params;
+		memset( &params, 0, sizeof( params ) );
+		params.orig[0] = m->cfg.worldMin[0];
+		params.orig[2] = m->cfg.worldMin[1];
+		params.tileWidth = m->tileSize;
+		params.tileHeight = m->tileSize;
+		params.maxTiles = ntiles;
+		params.maxPolys = 1 << ( 22 - dtIlog2( dtNextPow2( (unsigned int)ntiles ) ) );
+		k->nav = dtAllocNavMesh();
+		k->query = dtAllocNavMeshQuery();
+		k->tileVersion = (unsigned int*)calloc( ntiles, sizeof( unsigned int ) );
+		if ( k->nav == NULL || k->query == NULL || k->tileVersion == NULL || dtStatusFailed( k->nav->init( &params ) ) ||
+			 dtStatusFailed( k->query->init( k->nav, RN_QUERY_NODES ) ) )
+		{
+			freeClass( k );
+			*err = RN_ERR_MEMORY;
+			return NULL;
+		}
 		k->used = 1;
 		k->index = index;
 	}
 	k->lastUse = ++m->clock;
-	if ( !k->built )
+	*err = updateClass( m, k );
+	if ( *err )
 	{
-		*err = buildClass( m, k, floorMs );
-		if ( *err )
-		{
-			freeClass( k );
-			return NULL;
-		}
+		freeClass( k );
+		return NULL;
 	}
 	return k;
 }
 
-// Builds the class for `radius` when needed (queries do this themselves) and copies the statistics of the
-// last build into stats (RN_STATS_FLOATS): total ms, floor ms (0 when the floor was already built), classify
-// ms, regions ms, contours ms, polygons ms, detail+Detour ms, grid width, grid depth, spans, regions,
-// polygons, vertices, detail triangles, Detour data bytes, class radius.
+// Brings the class for `radius` up to date (queries do this themselves) and copies this update's statistics
+// (all zero but the tile counts and radius when nothing was stale) into stats (RN_STATS_FLOATS): total ms, floor ms, classify ms, regions ms, contours ms, polygons ms,
+// detail+Detour ms, tiles built, tiles with floor, spans, regions, then over the tiles built: polygons,
+// vertices, detail triangles, Detour data bytes; and the class radius.
 RN_API int rn_build( int handle, float radius, float* stats )
 {
 	rnNavmesh* m = meshOf( handle );
@@ -1332,6 +1533,13 @@ static int pointArgs( const float* p, int n )
 	return 0;
 }
 
+// A point counts as over the admitted mesh when its nearest admitted point is within 1 mm (planar): Detour's
+// inside test is strict, so a point exactly on a polygon edge (a tile border) would otherwise not count.
+static int overMesh( const float* query, const float* nearest, bool over )
+{
+	return over || dtVdist2DSqr( query, nearest ) <= 1.0e-6f;
+}
+
 // Nearest admitted point per query point: out 4 floats each (x y z, flag: 0 none within the snap extents,
 // 1 snapped, 2 the point lies over the polygon). Returns how many were found, or an error.
 RN_API int rn_nearest( int handle, const float* points, int count, float radius, int ignore, float snapH, float snapV, float* out )
@@ -1363,7 +1571,7 @@ RN_API int rn_nearest( int handle, const float* points, int count, float radius,
 		if ( ref == 0 )
 			continue;
 		dtVcopy( o, pt );
-		o[3] = over ? 2.0f : 1.0f;
+		o[3] = overMesh( points + 3 * i, pt, over ) ? 2.0f : 1.0f;
 		++found;
 	}
 	return found;
@@ -1402,16 +1610,14 @@ RN_API int rn_find_path( int handle, const float* in, float radius, int ignore, 
 		return 0;
 	bool endOver = false;
 	q->findNearestPoly( in + 3, ext, &filter, &endRef, end, &endOver );
-	const int snappedEnd = endRef != 0 && endOver;
+	const int snappedEnd = endRef != 0 && overMesh( in + 3, end, endOver );
 	if ( endRef == 0 )
 	{
 		// The target is off the admitted mesh: aim at the admitted polygon nearest it anywhere, so the path
-		// ends at the reachable point nearest the target. The search box just covers the mesh from the target
+		// ends at the reachable point nearest the target. The search box covers the world from the target
 		// (Detour visits every tile coordinate the box spans).
-		const dtMeshHeader* hd = ( (const dtNavMesh*)k->nav )->getTile( 0 )->header;
-		float far[3];
-		for ( int a = 0; a < 3; ++a )
-			far[a] = fmaxf( fabsf( in[3 + a] - hd->bmin[a] ), fabsf( in[3 + a] - hd->bmax[a] ) ) + 1.0f;
+		const float far[3] = { fmaxf( fabsf( in[3] - m->cfg.worldMin[0] ), fabsf( in[3] - m->cfg.worldMax[0] ) ) + 1.0f, 2.0f * RN_MAX_COORD,
+							   fmaxf( fabsf( in[5] - m->cfg.worldMin[1] ), fabsf( in[5] - m->cfg.worldMax[1] ) ) + 1.0f };
 		q->findNearestPoly( in + 3, far, &filter, &endRef, end, NULL );
 		if ( endRef == 0 )
 			return 0;
@@ -1477,7 +1683,7 @@ RN_API int rn_raycast( int handle, const float* points, int count, float radius,
 	q->findNearestPoly( points, ext, &filter, &ref, pt, &over );
 	if ( ref == 0 )
 		return 0;
-	if ( !over )
+	if ( !overMesh( points, pt, over ) )
 	{
 		dtVcopy( out + 2, pt );
 		out[1] = sqrtf( dtVdist2DSqr( pt, points ) );
@@ -1492,7 +1698,34 @@ RN_API int rn_raycast( int handle, const float* points, int count, float radius,
 		hit.maxPath = RN_MAX_PATH_POLYS;
 		const float* a = points + 3 * i;
 		const float* b = a + 3;
-		const dtStatus st = q->raycast( ref, a, b, &filter, 0, &hit );
+		// Upstream limitation: a ray lying exactly on a tile border line reports a false hit where it passes a
+		// tile corner (external links cover parts of the shared edge). Such a segment is cast 0.1 mm to the
+		// positive side of the border (far below the cell size); any other segment is cast as given.
+		float sa[3], sb[3];
+		dtVcopy( sa, a );
+		dtVcopy( sb, b );
+		int shifted = 0;
+		for ( int axis = 0; axis < 3; axis += 2 )
+		{
+			const float origin = m->cfg.worldMin[axis / 2];
+			const float ka = ( a[axis] - origin ) / m->tileSize, kb = ( b[axis] - origin ) / m->tileSize;
+			if ( fabsf( ka - roundf( ka ) ) * m->tileSize < 1.0e-5f && fabsf( kb - roundf( kb ) ) * m->tileSize < 1.0e-5f && roundf( ka ) == roundf( kb ) )
+			{
+				sa[axis] += 1.0e-4f;
+				sb[axis] += 1.0e-4f;
+				shifted = 1;
+			}
+		}
+		if ( shifted )
+		{
+			// The shifted start may lie in the polygon across the border.
+			const float near[3] = { m->cfg.cs, snapV, m->cfg.cs };
+			dtPolyRef across = 0;
+			q->findNearestPoly( sa, near, &filter, &across, NULL, NULL );
+			if ( across != 0 )
+				ref = across;
+		}
+		const dtStatus st = q->raycast( ref, sa, sb, &filter, 0, &hit );
 		if ( dtStatusFailed( st ) || hit.pathCount == 0 )
 			return RN_ERR_STATE;
 		if ( hit.t != FLT_MAX || dtStatusDetail( st, DT_BUFFER_TOO_SMALL ) )
@@ -1577,28 +1810,37 @@ RN_API int rn_random( int handle, const float* center, float maxRadius, int coun
 	return found;
 }
 
-// The floor built (queries that need only the floor and the obstacles). 0 or an error.
-static int ensureFloor( rnNavmesh* m )
+// The walkable floor span under (x, y, z): in the tile containing the point (its heightfield built if needed),
+// the span of the point's cell whose floor is nearest y within the agent's climb (plus a cell height). Returns
+// the span (and *tile), -1 when none, or an error (< -1: a tile heightfield failed to build).
+static int spanAt( rnNavmesh* m, const float* p, const rnTile** tile )
 {
-	return m->floorBuilt ? 0 : buildFloor( m );
-}
-
-// The walkable floor span under (x, y, z): the span of the point's cell whose floor is nearest y within the
-// agent's climb (plus a cell height); -1 when none.
-static int spanAt( const rnNavmesh* m, const float* p )
-{
-	const rcCompactHeightfield* chf = m->chf;
+	const float fx = floorf( ( p[0] - m->cfg.worldMin[0] ) / m->tileSize ), fz = floorf( ( p[2] - m->cfg.worldMin[1] ) / m->tileSize );
+	if ( fx < 0.0f || fz < 0.0f || fx >= (float)m->tilesX || fz >= (float)m->tilesZ )
+		return -1;
+	const int ti = (int)fx + (int)fz * m->tilesX;
+	rnTile* t = &m->tiles[ti];
+	if ( !t->hasFloor )
+		return -1;
+	if ( !t->built )
+	{
+		const int err = buildTileFloor( m, ti );
+		if ( err )
+			return err;
+	}
+	const rcCompactHeightfield* chf = t->chf;
 	if ( chf == NULL )
 		return -1;
-	const float fx = floorf( ( p[0] - chf->bmin[0] ) / chf->cs ), fz = floorf( ( p[2] - chf->bmin[2] ) / chf->cs );
-	if ( fx < 0.0f || fz < 0.0f || fx >= (float)chf->width || fz >= (float)chf->height )
-		return -1;
-	const rcCompactCell& cell = chf->cells[(int)fx + (int)fz * chf->width];
+	int x = (int)floorf( ( p[0] - chf->bmin[0] ) / chf->cs ), z = (int)floorf( ( p[2] - chf->bmin[2] ) / chf->cs );
+	// A point on the tile's far edge belongs to the cell inside.
+	x = x < 0 ? 0 : ( x >= chf->width ? chf->width - 1 : x );
+	z = z < 0 ? 0 : ( z >= chf->height ? chf->height - 1 : z );
+	const rcCompactCell& cell = chf->cells[x + z * chf->width];
 	int best = -1;
 	float bestDy = m->cfg.agentClimb + chf->ch;
 	for ( int i = (int)cell.index, ni = (int)( cell.index + cell.count ); i < ni; ++i )
 	{
-		if ( !m->walk[i] )
+		if ( !t->walk[i] )
 			continue;
 		const float dy = fabsf( chf->bmin[1] + chf->spans[i].y * chf->ch - p[1] );
 		if ( dy <= bestDy )
@@ -1607,12 +1849,14 @@ static int spanAt( const rnNavmesh* m, const float* p )
 			best = i;
 		}
 	}
+	*tile = t;
 	return best;
 }
 
 // Distance per point to the nearest floor edge or obstacle (other than `ignore`): out 2 floats each
 // [distance, owner] (owner -1 a floor edge, -2 the point is not over walkable floor: distance 0). Floor
-// edges are located as edgeSeeds describes; obstacle distances are exact. Returns count, or an error.
+// edges are located as edgeSeeds describes, up to radiusMax + margin away (a tile's border reach): a floor
+// edge further away reports that reach. Obstacle distances are exact. Returns count, or an error.
 RN_API int rn_wall_distance( int handle, const float* points, int count, int ignore, float* out )
 {
 	rnNavmesh* m = meshOf( handle );
@@ -1623,27 +1867,31 @@ RN_API int rn_wall_distance( int handle, const float* points, int count, int ign
 	if ( count > RN_MAX_BATCH )
 		return RN_ERR_LIMIT;
 	int err = pointArgs( points, 3 * count );
-	if ( err || ( err = ensureFloor( m ) ) != 0 )
+	if ( err )
 		return err;
+	const float reach = m->cfg.radiusMax + m->cfg.margin;
 	for ( int i = 0; i < count; ++i )
 	{
 		const float* p = points + 3 * i;
 		float* o = out + 2 * i;
-		const int s = spanAt( m, p );
+		const rnTile* t = NULL;
+		const int s = spanAt( m, p, &t );
+		if ( s < -1 )
+			return s;
 		if ( s < 0 )
 		{
 			o[0] = 0.0f;
 			o[1] = -2.0f;
 			continue;
 		}
-		float best = FLT_MAX;
+		float best = reach;
 		int owner = -1;
-		if ( m->seed[2 * s] != FLT_MAX )
+		if ( t->seed[2 * s] != FLT_MAX )
 		{
-			const float dx = m->seed[2 * s] - p[0], dz = m->seed[2 * s + 1] - p[2];
-			best = sqrtf( dx * dx + dz * dz );
+			const float dx = t->seed[2 * s] - p[0], dz = t->seed[2 * s + 1] - p[2];
+			best = fminf( reach, sqrtf( dx * dx + dz * dz ) );
 		}
-		const float y = m->chf->bmin[1] + m->chf->spans[s].y * m->chf->ch;
+		const float y = t->chf->bmin[1] + t->chf->spans[s].y * t->chf->ch;
 		for ( int oi = 0; oi < RN_MAX_OBSTACLES; ++oi )
 		{
 			const rnObstacle* ob = &m->obstacles[oi];
@@ -1680,11 +1928,9 @@ RN_API int rn_box_clear( int handle, const float* in, int ignore, float* out )
 		return RN_ERR_PARAM;
 	if ( !allFinite( in, 8 ) )
 		return RN_ERR_NONFINITE;
-	if ( !inCoordRange( in, 8 ) || !( in[4] > 0.0f && in[5] > 0.0f && in[6] > 0.0f ) || !( in[7] >= 0.0f && in[7] <= 100.0f ) )
+	// The margin is measured against floor edges up to the tile border reach (see rn_wall_distance).
+	if ( !inCoordRange( in, 8 ) || !( in[4] > 0.0f && in[5] > 0.0f && in[6] > 0.0f ) || !( in[7] >= 0.0f && in[7] <= m->cfg.radiusMax + m->cfg.margin ) )
 		return RN_ERR_PARAM;
-	int err = ensureFloor( m );
-	if ( err )
-		return err;
 	out[0] = -1.0f;
 	const float cy = cosf( in[3] ), sy = sinf( in[3] );
 	// A yaw about +Y maps local (x, z) to (x cos + z sin, -x sin + z cos).
@@ -1714,10 +1960,8 @@ RN_API int rn_box_clear( int handle, const float* in, int ignore, float* out )
 			}
 		}
 	}
-	if ( m->chf == NULL )
-		return 1;
 	// The footprint sampled no more than half a cell apart, edges included.
-	const float cs = m->chf->cs;
+	const float cs = m->cfg.cs;
 	const double nxd = ceil( 2.0 * in[4] / ( 0.5 * cs ) ) + 1, nzd = ceil( 2.0 * in[6] / ( 0.5 * cs ) ) + 1;
 	if ( nxd * nzd > (double)RN_MAX_CELLS )
 		return RN_ERR_LIMIT;
@@ -1728,12 +1972,15 @@ RN_API int rn_box_clear( int handle, const float* in, int ignore, float* out )
 		{
 			const float lx = -in[4] + 2.0f * in[4] * ix / ( nx - 1 ), lz = -in[6] + 2.0f * in[6] * iz / ( nz - 1 );
 			const float p[3] = { in[0] + lx * cy + lz * sy, base, in[2] - lx * sy + lz * cy };
-			const int s = spanAt( m, p );
+			const rnTile* t = NULL;
+			const int s = spanAt( m, p, &t );
+			if ( s < -1 )
+				return s;
 			if ( s < 0 )
 				return 1;
-			if ( margin > 0.0f && m->seed[2 * s] != FLT_MAX )
+			if ( margin > 0.0f && t->seed[2 * s] != FLT_MAX )
 			{
-				const float dx = m->seed[2 * s] - p[0], dz = m->seed[2 * s + 1] - p[2];
+				const float dx = t->seed[2 * s] - p[0], dz = t->seed[2 * s + 1] - p[2];
 				if ( dx * dx + dz * dz <= margin * margin )
 					return 1;
 			}
@@ -1742,7 +1989,7 @@ RN_API int rn_box_clear( int handle, const float* in, int ignore, float* out )
 	return 0;
 }
 
-// The class mesh for `radius` as polygons (display, tests): per polygon [area, flags, n, xyz * n]. Returns
+// The class mesh for `radius` as polygons of every tile (display, tests): per polygon [area, flags, n, xyz * n]. Returns
 // the floats needed (writes only when they fit in max), or an error.
 RN_API int rn_export( int handle, float radius, float* out, int max )
 {
@@ -1755,27 +2002,35 @@ RN_API int rn_export( int handle, float radius, float* out, int max )
 	rnClass* k = classFor( m, radius, &err );
 	if ( k == NULL )
 		return err;
-	if ( k->nav == NULL )
-		return 0;
-	const dtMeshTile* tile = ( (const dtNavMesh*)k->nav )->getTile( 0 );
-	if ( tile == NULL || tile->header == NULL )
-		return 0;
+	const dtNavMesh* nav = k->nav;
 	int need = 0;
-	for ( int i = 0; i < tile->header->polyCount; ++i )
-		need += 3 + 3 * tile->polys[i].vertCount;
+	for ( int ti = 0; ti < nav->getMaxTiles(); ++ti )
+	{
+		const dtMeshTile* tile = nav->getTile( ti );
+		if ( tile == NULL || tile->header == NULL )
+			continue;
+		for ( int i = 0; i < tile->header->polyCount; ++i )
+			need += 3 + 3 * tile->polys[i].vertCount;
+	}
 	if ( need > max )
 		return need;
 	int at = 0;
-	for ( int i = 0; i < tile->header->polyCount; ++i )
+	for ( int ti = 0; ti < nav->getMaxTiles(); ++ti )
 	{
-		const dtPoly* p = &tile->polys[i];
-		out[at++] = (float)p->getArea();
-		out[at++] = (float)p->flags;
-		out[at++] = (float)p->vertCount;
-		for ( int v = 0; v < p->vertCount; ++v )
+		const dtMeshTile* tile = nav->getTile( ti );
+		if ( tile == NULL || tile->header == NULL )
+			continue;
+		for ( int i = 0; i < tile->header->polyCount; ++i )
 		{
-			dtVcopy( out + at, &tile->verts[3 * p->verts[v]] );
-			at += 3;
+			const dtPoly* p = &tile->polys[i];
+			out[at++] = (float)p->getArea();
+			out[at++] = (float)p->flags;
+			out[at++] = (float)p->vertCount;
+			for ( int v = 0; v < p->vertCount; ++v )
+			{
+				dtVcopy( out + at, &tile->verts[3 * p->verts[v]] );
+				at += 3;
+			}
 		}
 	}
 	return need;

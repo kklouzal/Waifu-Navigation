@@ -16,7 +16,7 @@ RN="$ROOT/third_party/recastnavigation"
 [ -f "$RN/Recast/Include/Recast.h" ] || { echo "recastnavigation submodule missing: git submodule update --init" >&2; exit 1; }
 OUT="${OUT:-$ROOT/wasm}"
 mkdir -p "$OUT"
-EXPORTS="_malloc,_free,_rn_create,_rn_destroy,_rn_set_floor,_rn_set_obstacle,_rn_remove_obstacle,_rn_build,\
+EXPORTS="_malloc,_free,_rn_create,_rn_destroy,_rn_set_floor,_rn_set_obstacle,_rn_remove_obstacle,_rn_remove_floor,_rn_build,\
 _rn_nearest,_rn_find_path,_rn_raycast,_rn_random,_rn_wall_distance,_rn_box_clear,_rn_export"
 SOURCES=("$RN"/Recast/Source/*.cpp "$RN"/Detour/Source/*.cpp "$ROOT/native/rn_recast.cpp")
 # em++: C++ sources (links the C++ ABI runtime Detour's static locals need).

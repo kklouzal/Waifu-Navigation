@@ -1,12 +1,17 @@
 /**
- * A navigation mesh over a walkable floor with obstacles, and its queries.
+ * A tiled navigation mesh over walkable floor pieces with obstacles, and its queries.
+ *
+ * The world is a fixed rectangle (`world`) cut into square tiles of `tileCells` cells (Detour's tiled
+ * navmesh). Floor pieces (triangle meshes with string ids) can be added and removed; tiles are built for the
+ * floor they hold, so regions can stream in and out. A change rebuilds only the tiles it can affect.
  *
  * Every query names an agent radius (up to `radius.max`). The radius is rounded up to a class (a multiple of
- * `radius.step`); each class has its own Detour mesh of the floor at least that far (plus a margin of half a
- * cell) from every floor edge and obstacle, built from the shared floor heightfield on the class's first
- * query or by `prepare(radius)`, and kept until the floor or an obstacle changes. At most four classes are
- * kept (the least recently used goes). Obstacles have string ids; a query may ignore one of them (planning
- * up to a seat's edge).
+ * `radius.step`); each class is a tiled Detour mesh of the floor at least that far, plus a clearance margin
+ * (cell x (0.75 + edgeMaxError): the cell and contour error, so paths keep the radius), from every floor edge
+ * and obstacle. The tiles' heightfields are shared by the classes; a class builds on its first query or
+ * `prepare(radius)` and later rebuilds only the tiles a change touched. At most four classes are kept (the
+ * least recently used goes). Obstacles have string ids; a query may ignore one of them (planning up to a
+ * seat's edge).
  *
  * Ownership (M0): the mesh owns its native navmesh until `dispose()` (or the engine's); the native side
  * copies the floor and obstacles, so callers keep their arrays. Results are fresh JS values.
@@ -29,7 +34,11 @@ export interface NavMeshConfig {
   agentClimb?: number;
   /** Steepest walkable floor (degrees); default 45. */
   maxSlope?: number;
-  /** Largest agent radius (m, at most 2) and the class step radii are rounded up to; default 1 in 0.025 steps. */
+  /** World rectangle (x, z) the floor must lie in; default -32..32 m on both axes. At most 1024 tiles. */
+  world?: { min: readonly [number, number]; max: readonly [number, number] };
+  /** Tile edge in cells; default 64 (3.2 m at the default cell size). */
+  tileCells?: number;
+  /** Largest agent radius (m, at most 2) and the class step radii are rounded up to; default 0.6 in 0.025 steps. */
   radius?: { max: number; step: number };
   /** Clearance subtracted before quantising (m), covering cell discretisation; default half a cell. */
   clearanceMargin?: number;
@@ -70,8 +79,6 @@ export interface BuildStats {
   contourMs: number;
   polygonMs: number;
   detailMs: number;
-  gridWidth: number;
-  gridDepth: number;
   spans: number;
   regions: number;
   polygons: number;
@@ -80,6 +87,9 @@ export interface BuildStats {
   dataBytes: number;
   /** The class radius built. */
   classRadius: number;
+  /** Tiles rebuilt by this update, and tiles holding floor. */
+  tilesBuilt: number;
+  tilesWithFloor: number;
 }
 
 export interface NearestPoint {
@@ -133,7 +143,7 @@ export interface BoxQuery {
   /** Rotation about +Y (radians; yaw 0 keeps local axes on world axes). */
   yaw: number;
   half: Vec3;
-  /** Required gap to obstacles and floor edges (m); default 0. */
+  /** Required gap to obstacles and floor edges (m), at most `wallReach`; default 0. */
   margin?: number;
 }
 
@@ -151,7 +161,7 @@ export interface NavPolygon {
   vertices: Float32Array;
 }
 
-const CONFIG_FLOATS = 14;
+const CONFIG_FLOATS = 19;
 const STATS_FLOATS = 16;
 const PATH_HEADER = 12;
 const DEFAULT_SNAP_H = 0.5;
@@ -168,7 +178,9 @@ export const DEFAULT_NAVMESH_CONFIG = {
   agentHeight: 2.6,
   agentClimb: 0.2,
   maxSlope: 45,
-  radius: { max: 1, step: 0.025 },
+  radius: { max: 0.6, step: 0.025 },
+  world: { min: [-32, -32], max: [32, 32] },
+  tileCells: 64,
   edgeMaxError: 1,
   edgeMaxLength: 0,
   detailSampleMaxError: 0.02,
@@ -180,10 +192,14 @@ export class NavMesh {
   private handle: number;
   private readonly slots = new Map<string, number>();
   private readonly ids: (string | null)[] = new Array<string | null>(NAVIGATION_LIMITS.obstacles).fill(null);
+  private readonly floorSlots = new Map<string, number>();
+  private readonly floorIds: (string | null)[] = new Array<string | null>(NAVIGATION_LIMITS.floors).fill(null);
   private lastStats: BuildStats | null = null;
   /** Resolved radius limit and class step (m). */
   readonly radius: { readonly max: number; readonly step: number };
   readonly cellSize: number;
+  /** Floor edges further than this (m) report this distance (wallDistance): a tile border's reach. */
+  readonly wallReach: number;
 
   /** @internal Use NavigationEngine.createNavMesh. */
   constructor(
@@ -195,6 +211,8 @@ export class NavMesh {
     const radius = config.radius ?? d.radius;
     const cellSize = config.cellSize ?? d.cellSize;
     const partition = PARTITIONS[config.partition ?? d.partition];
+    const world = config.world ?? d.world;
+    const margin = config.clearanceMargin ?? cellSize * (0.75 + (config.edgeMaxError ?? d.edgeMaxError));
     if (partition === undefined) throw new NavigationInputError("createNavMesh", -5);
     const values = [
       cellSize,
@@ -204,13 +222,18 @@ export class NavMesh {
       config.maxSlope ?? d.maxSlope,
       radius.step,
       radius.max,
-      config.clearanceMargin ?? cellSize * (0.75 + (config.edgeMaxError ?? d.edgeMaxError)),
+      margin,
       config.edgeMaxError ?? d.edgeMaxError,
       config.edgeMaxLength ?? d.edgeMaxLength,
       config.detailSampleDistance ?? 6 * cellSize,
       config.detailSampleMaxError ?? d.detailSampleMaxError,
       partition,
-      config.minRegionArea ?? d.minRegionArea
+      config.minRegionArea ?? d.minRegionArea,
+      config.tileCells ?? d.tileCells,
+      world.min[0],
+      world.min[1],
+      world.max[0],
+      world.max[1]
     ];
     if (values.length !== CONFIG_FLOATS) throw new Error("waifu-navigation: config layout");
     this.handle = engine.withRegion(CONFIG_FLOATS, (p) => {
@@ -219,6 +242,7 @@ export class NavMesh {
     });
     this.radius = { max: radius.max, step: radius.step };
     this.cellSize = cellSize;
+    this.wallReach = radius.max + margin;
   }
 
   get disposed(): boolean {
@@ -231,12 +255,13 @@ export class NavMesh {
   }
 
   /**
-   * Replaces the walkable floor: vertices xyz and triangle indices (a b c per triangle, facing up: (b - a) x
-   * (c - a) points to +Y). An empty floor gives an empty mesh (every query finds nothing).
+   * Adds or replaces the floor piece `id`: vertices xyz (inside the world rectangle) and triangle indices (a b c
+   * per triangle, facing up: (b - a) x (c - a) points to +Y). The tiles the old and new piece overlap rebuild.
    */
-  setFloor(vertices: ArrayLike<number>, indices: ArrayLike<number>): void {
+  setFloor(id: string, vertices: ArrayLike<number>, indices: ArrayLike<number>): void {
     const h = this.live();
-    if (vertices.length % 3 !== 0 || indices.length % 3 !== 0) throw new NavigationInputError("setFloor", -5);
+    if (typeof id !== "string" || id.length === 0) throw new NavigationInputError("setFloor", -5);
+    if (vertices.length % 3 !== 0 || indices.length % 3 !== 0 || vertices.length === 0 || indices.length === 0) throw new NavigationInputError("setFloor", -5);
     const nv = vertices.length / 3;
     const nt = indices.length / 3;
     if (nv > NAVIGATION_LIMITS.floorVertices || nt > NAVIGATION_LIMITS.floorTriangles) throw new NavigationInputError("setFloor", -1);
@@ -245,13 +270,39 @@ export class NavMesh {
       const index = indices[i]!;
       if (!Number.isInteger(index) || index < 0 || index >= nv) throw new NavigationInputError("setFloor", -5);
     }
+    let slot = this.floorSlots.get(id);
+    const isNew = slot === undefined;
+    if (slot === undefined) {
+      slot = this.floorIds.indexOf(null);
+      if (slot < 0) throw new NavigationInputError("setFloor", -1);
+    }
+    const s = slot;
     const e = this.engine;
     e.withRegion(vertices.length + indices.length, (p) => {
       e.writeFloats(p, vertices);
       const tris = p + vertices.length * 4;
       e.writeInts(tris, indices);
-      e.call("setFloor", "rn_set_floor", h, p, nv, tris, nt);
+      e.call("setFloor", "rn_set_floor", h, s, p, nv, tris, nt);
     });
+    if (isNew) {
+      this.floorSlots.set(id, s);
+      this.floorIds[s] = id;
+    }
+  }
+
+  /** Removes the floor piece `id` (its tiles rebuild without it); false when there is none. */
+  removeFloor(id: string): boolean {
+    const h = this.live();
+    const slot = this.floorSlots.get(id);
+    if (slot === undefined) return false;
+    this.engine.call("removeFloor", "rn_remove_floor", h, slot);
+    this.floorSlots.delete(id);
+    this.floorIds[slot] = null;
+    return true;
+  }
+
+  get floorPieceIds(): string[] {
+    return [...this.floorSlots.keys()];
   }
 
   /** Adds or replaces an obstacle (one or more shapes) under `id`. */
@@ -298,9 +349,9 @@ export class NavMesh {
   }
 
   /**
-   * Builds the class for `radius` if it is not built (queries do this themselves; this moves the cost out of
-   * a query, e.g. after a scale change). Returns the statistics of the last build (a class already built
-   * returns its earlier build's figures only if no other class was built since).
+   * Brings the class for `radius` up to date (queries do this themselves; this moves the cost out of a query,
+   * e.g. after a scale or obstacle change). Returns the statistics of the last update (tilesBuilt 0 when the
+   * class was already up to date and nothing was rebuilt).
    */
   prepare(radius: number): BuildStats {
     const h = this.live();
@@ -317,8 +368,8 @@ export class NavMesh {
       contourMs: stats[4]!,
       polygonMs: stats[5]!,
       detailMs: stats[6]!,
-      gridWidth: stats[7]!,
-      gridDepth: stats[8]!,
+      tilesBuilt: stats[7]!,
+      tilesWithFloor: stats[8]!,
       spans: stats[9]!,
       regions: stats[10]!,
       polygons: stats[11]!,
@@ -423,7 +474,7 @@ export class NavMesh {
     });
   }
 
-  /** Distance from `point` to the nearest floor edge or obstacle (other than `ignore`). */
+  /** Distance from `point` to the nearest floor edge or obstacle (other than `ignore`), at most `wallReach`. */
   wallDistance(point: Vec3, ignore?: string): WallDistance {
     const out = new Float32Array(2);
     this.wallDistanceMany(point, out, ignore);

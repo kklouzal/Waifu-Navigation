@@ -41,16 +41,18 @@ export const NAVIGATION_LIMITS = {
   navMeshes: 32,
   /** Obstacles per navmesh (ids). */
   obstacles: 63,
+  /** Floor pieces per navmesh (ids). */
+  floors: 64,
+  /** Tiles in a navmesh's world rectangle. */
+  tiles: 1024,
   /** Shapes per obstacle. */
   shapesPerObstacle: 32,
   /** Points of a hull shape. */
   hullPoints: 64,
   floorVertices: 1 << 18,
   floorTriangles: 1 << 18,
-  /** Grid cells (floor bounds / cell size squared). */
+  /** Cells of a padded tile ((tileCells + 2 border) squared). */
   cells: 1 << 22,
-  /** Clearance bands ((radius.max - radius.min) / radius.step). */
-  bands: 61,
   /** Points per batch query. */
   batch: 65536,
   /** Points of a returned path. */

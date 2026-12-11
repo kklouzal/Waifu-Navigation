@@ -24,7 +24,7 @@ const BENCH = { center: [0, 0.25, 0] as Vec3, half: [1.5, 0.25, 0.3] as Vec3 };
 function room(e: NavigationEngine, config: NavMeshConfig = {}, withBench = true): NavMesh {
   const nav = e.createNavMesh(config);
   const floor = floorRect(-3, -3, 3, 3, 0);
-  nav.setFloor(floor.vertices, floor.indices);
+  nav.setFloor("floor", floor.vertices, floor.indices);
   if (withBench) nav.setObstacle("bench", [{ kind: "box", center: BENCH.center, half: BENCH.half }]);
   return nav;
 }
@@ -88,7 +88,7 @@ test("radius classes: a narrow gap admits a small agent and not a large one", as
   const e = await engine();
   const nav = e.createNavMesh();
   const floor = floorRect(-3, -3, 3, 3, 0);
-  nav.setFloor(floor.vertices, floor.indices);
+  nav.setFloor("floor", floor.vertices, floor.indices);
   // A wall across z = 0 with a 0.8 m gap at x in [-0.4, 0.4].
   nav.setObstacle("left", [{ kind: "box", center: [-1.7, 0.5, 0], half: [1.3, 0.5, 0.1] }]);
   nav.setObstacle("right", [{ kind: "box", center: [1.7, 0.5, 0], half: [1.3, 0.5, 0.1] }]);
@@ -123,19 +123,20 @@ test("ignoring an obstacle admits the cells only it keeps out (walking up to a s
 
 test("obstacles added, replaced and removed change the mesh", async () => {
   const nav = room(await engine(), {}, false);
-  const straight = nav.findPath([0, 0, -2], [0, 0, 2], { radius: 0.2 });
-  assert.equal(straight.points.length, 6, "no obstacle: a straight line");
+  // Straight walks (along x = 0, a tile border: a collinear corner may sit on it).
+  const straight = (): boolean => Math.abs(nav.findPath([0, 0, -2], [0, 0, 2], { radius: 0.2 }).length - 4) < 1e-3;
+  assert.ok(straight(), "no obstacle: a straight line");
   nav.setObstacle("bench", [{ kind: "box", center: BENCH.center, half: BENCH.half }]);
-  assert.ok(nav.findPath([0, 0, -2], [0, 0, 2], { radius: 0.2 }).points.length > 6);
+  assert.ok(!straight());
   // Replaced by a small cylinder off the line.
   nav.setObstacle("bench", [{ kind: "cylinder", center: [2, 0.3, 0], radius: 0.2, halfHeight: 0.3 }]);
-  assert.equal(nav.findPath([0, 0, -2], [0, 0, 2], { radius: 0.2 }).points.length, 6);
+  assert.ok(straight());
   assert.equal(nav.removeObstacle("bench"), true);
   assert.equal(nav.removeObstacle("bench"), false);
   assert.deepEqual(nav.obstacleIds, []);
   // An obstacle above head height does not block; one at head height does.
   nav.setObstacle("shelf", [{ kind: "box", center: [0, 3, 0], half: [3, 0.1, 0.5] }]);
-  assert.equal(nav.findPath([0, 0, -2], [0, 0, 2], { radius: 0.2 }).points.length, 6);
+  assert.ok(straight());
   nav.setObstacle("shelf", [{ kind: "box", center: [0, 1.5, 0], half: [3, 0.1, 0.5] }]);
   assert.notEqual(nav.findPath([0, 0, -2], [0, 0, 2], { radius: 0.2 }).status, "success");
   nav.dispose();
@@ -208,13 +209,14 @@ test("random points: within the radius, reachable, deterministic per seed", asyn
 test("wall distance: floor edges conservative within two cells, obstacles exact, ignore", async () => {
   const nav = room(await engine());
   const cell = nav.cellSize;
-  const edge = nav.wallDistance([2, 0, -2]);
+  const edge = nav.wallDistance([2.6, 0, -2]);
   assert.equal(edge.nearest, "edge");
-  assert.ok(edge.distance >= 1 - 2 * cell && edge.distance <= 1 + 0.75 * cell, `edge ${edge.distance}`);
-  const bench = nav.wallDistance([0, 0, -1]);
+  assert.ok(edge.distance >= 0.4 - 2 * cell && edge.distance <= 0.4 + 0.75 * cell, `edge ${edge.distance}`);
+  const bench = nav.wallDistance([0, 0, -0.8]);
   assert.equal(bench.nearest, "bench");
-  assert.ok(Math.abs(bench.distance - 0.7) < 1e-5);
-  assert.equal(nav.wallDistance([0, 0, -1], "bench").nearest, "edge");
+  assert.ok(Math.abs(bench.distance - 0.5) < 1e-5);
+  // Ignoring the bench, the nearest floor edge is 2.2 m away: beyond the reach, reported as the reach.
+  assert.deepEqual(nav.wallDistance([0, 0, -0.8], "bench"), { distance: Math.fround(nav.wallReach), nearest: "edge" });
   assert.deepEqual(nav.wallDistance([9, 0, 9]), { distance: 0, nearest: null });
   nav.dispose();
 });
@@ -225,9 +227,11 @@ test("box footprint: clear, blocked by an obstacle (named), off the floor, margi
   assert.deepEqual(nav.boxClear(seat), { clear: true, reason: "clear", obstacle: null });
   assert.deepEqual(nav.boxClear({ ...seat, center: [0, 0.25, -0.5] }), { clear: false, reason: "obstacle", obstacle: "bench" });
   assert.equal(nav.boxClear({ ...seat, center: [0, 0.25, -0.5] }, "bench").clear, true);
-  // Margin: 0.9 m from the bench face; 1 m margin fails, 0.5 m passes.
-  assert.equal(nav.boxClear({ ...seat, margin: 0.5 }).clear, true);
-  assert.equal(nav.boxClear({ ...seat, margin: 1 }).reason, "obstacle");
+  // Margin: 0.4 m from the bench face; 0.3 m passes, 0.5 m fails; past the reach it is rejected.
+  const near = { ...seat, center: [0, 0.25, -1] as Vec3 };
+  assert.equal(nav.boxClear({ ...near, margin: 0.3 }).clear, true);
+  assert.equal(nav.boxClear({ ...near, margin: 0.5 }).reason, "obstacle");
+  rejects(() => nav.boxClear({ ...near, margin: nav.wallReach + 0.1 }), -5);
   // Rotated so a corner pokes past the floor edge.
   assert.equal(nav.boxClear({ ...seat, center: [2.6, 0.25, -2], yaw: Math.PI / 4 }).reason, "off-floor");
   assert.equal(nav.boxClear({ ...seat, center: [2.2, 0.25, -2], yaw: 0 }).clear, true);
@@ -239,7 +243,7 @@ test("disc floor: paths stay inside the rim by the radius", async () => {
   const e = await engine();
   const nav = e.createNavMesh();
   const disc = floorDisc([0, -0.035, 0], 4.3, 96);
-  nav.setFloor(disc.vertices, disc.indices);
+  nav.setFloor("disc", disc.vertices, disc.indices);
   nav.setObstacle("stool", [{ kind: "cylinder", center: [0, 0.25, 0], radius: 0.25, halfHeight: 0.25 }]);
   const radius = 0.3;
   for (const [a, b] of [[[-3.5, 0, 0], [3.5, 0, 0]], [[-2.5, 0, -2.5], [2.5, 0, 2.5]]] as [Vec3, Vec3][]) {
@@ -258,25 +262,36 @@ test("disc floor: paths stay inside the rim by the radius", async () => {
 
 test("degenerate input: empty floor, invalid values, limits, all rejected with typed errors and no crash", async () => {
   const e = await engine();
-  // Empty floor: an empty mesh.
+  // No floor: an empty mesh.
   const empty = e.createNavMesh();
   assert.equal(empty.findPath([0, 0, 0], [1, 0, 1], { radius: 0.2 }).status, "failed");
   assert.equal(empty.nearest([0, 0, 0], { radius: 0.2 }), null);
   assert.equal(empty.randomPoints([0, 0, 0], 1, 5, { radius: 0.2, seed: 1 }).length, 0);
   assert.equal(empty.raycast([0, 0, 0, 1, 0, 0], { radius: 0.2 }).startOff, true);
   assert.equal(empty.boxClear({ center: [0, 0.1, 0], yaw: 0, half: [0.1, 0.1, 0.1] }).reason, "off-floor");
+  assert.deepEqual(empty.wallDistance([0, 0, 0]), { distance: 0, nearest: null });
   assert.deepEqual(empty.polygons(0.2), []);
-  // Degenerate triangles only: still empty.
-  empty.setFloor([0, 0, 0, 1, 0, 0, 2, 0, 0], [0, 1, 2]);
+  // Degenerate triangles only: still empty; removing the piece empties it again.
+  empty.setFloor("line", [0, 0, 0, 1, 0, 0, 2, 0, 0], [0, 1, 2]);
   assert.equal(empty.findPath([0, 0, 0], [1, 0, 0], { radius: 0.2 }).status, "failed");
+  const square = floorRect(-1, -1, 1, 1, 0);
+  empty.setFloor("square", square.vertices, square.indices);
+  assert.equal(empty.findPath([-0.5, 0, -0.5], [0.5, 0, 0.5], { radius: 0.2 }).status, "success");
+  assert.equal(empty.removeFloor("square"), true);
+  assert.equal(empty.removeFloor("square"), false);
+  assert.equal(empty.findPath([-0.5, 0, -0.5], [0.5, 0, 0.5], { radius: 0.2 }).status, "failed");
   empty.dispose();
 
   const nav = room(e);
-  rejects(() => nav.setFloor([0, 0, NaN, 1, 0, 0, 0, 0, 1], [0, 1, 2]), -2);
-  rejects(() => nav.setFloor([0, 0, 0, 1, 0, 0, 0, 0, 1], [0, 1, 3]), -5);
-  rejects(() => nav.setFloor([0, 0, 0, 1, 0, 0, 0, 0, 1], [0, 1, 1.5]), -5);
-  rejects(() => nav.setFloor([0, 0, 0, 1, 0, 0, 0, 0], [0, 1, 2]), -5);
-  rejects(() => nav.setFloor([0, 0, 0, 1e6, 0, 0, 0, 0, 1], [0, 1, 2]), -5);
+  rejects(() => nav.setFloor("f", [0, 0, NaN, 1, 0, 0, 0, 0, 1], [0, 1, 2]), -2);
+  rejects(() => nav.setFloor("f", [0, 0, 0, 1, 0, 0, 0, 0, 1], [0, 1, 3]), -5);
+  rejects(() => nav.setFloor("f", [0, 0, 0, 1, 0, 0, 0, 0, 1], [0, 1, 1.5]), -5);
+  rejects(() => nav.setFloor("f", [0, 0, 0, 1, 0, 0, 0, 0], [0, 1, 2]), -5);
+  rejects(() => nav.setFloor("f", [0, 0, 0, 1e6, 0, 0, 0, 0, 1], [0, 1, 2]), -5);
+  rejects(() => nav.setFloor("f", [0, 0, 0, 40, 0, 0, 0, 0, 1], [0, 1, 2]), -5); // outside the world
+  rejects(() => nav.setFloor("f", [], []), -5);
+  rejects(() => nav.setFloor("", [0, 0, 0, 1, 0, 0, 0, 0, 1], [0, 1, 2]), -5);
+  assert.deepEqual(nav.floorPieceIds, ["floor"]);
   rejects(() => nav.setObstacle("x", [{ kind: "box", center: [0, 0, 0], half: [-1, 1, 1] }]), -5);
   rejects(() => nav.setObstacle("x", [{ kind: "box", center: [0, 0, 0], half: [0, 1, 1] }]), -5);
   rejects(() => nav.setObstacle("x", [{ kind: "box", center: [0, 0, 0], half: [1, 1, 1], rotation: [0, 0, 0, 2] }]), -3);
@@ -313,20 +328,18 @@ test("degenerate input: empty floor, invalid values, limits, all rejected with t
   assert.ok(many.polygons(0.05).length > 0);
   many.dispose();
 
-  // A grid past the cell limit fails at build with a limit error, and the mesh stays usable.
-  const huge = e.createNavMesh({ cellSize: 0.01 });
-  const big = floorRect(-50, -50, 50, 50, 0);
-  huge.setFloor(big.vertices, big.indices);
-  rejects(() => huge.prepare(0.2), -1);
-  const small = floorRect(-1, -1, 1, 1, 0);
-  huge.setFloor(small.vertices, small.indices);
-  assert.ok(huge.prepare(0.2).polygons > 0);
-  huge.dispose();
+  // A world past the tile limit, and degenerate worlds, are rejected.
+  rejects(() => e.createNavMesh({ world: { min: [-500, -500], max: [500, 500] } }), -1);
+  rejects(() => e.createNavMesh({ world: { min: [1, 0], max: [0, 1] } }), -5);
+  rejects(() => e.createNavMesh({ world: { min: [0, 0], max: [Infinity, 1] } }), -2);
+  rejects(() => e.createNavMesh({ tileCells: 8 }), -5);
+  rejects(() => e.createNavMesh({ tileCells: 64.5 }), -5);
 
   // Invalid configurations.
   rejects(() => e.createNavMesh({ cellSize: 0 }), -5);
   rejects(() => e.createNavMesh({ detailSampleDistance: 0 }), -5);
   rejects(() => e.createNavMesh({ radius: { max: 5, step: 0.025 } }), -5);
+  rejects(() => e.createNavMesh({ radius: { max: 0.5, step: 0 } }), -5);
   rejects(() => e.createNavMesh({ agentClimb: 3 }), -5);
   rejects(() => e.createNavMesh({ cellHeight: NaN }), -2);
 });
@@ -349,16 +362,19 @@ test("navmesh table: 32 live navmeshes, then a limit error; disposed meshes free
   assert.throws(() => e.createNavMesh(), /engine disposed/);
 });
 
-test("radius classes are kept (at most four) and rebuilt after a change", async () => {
-  const nav = room(await engine());
+test("radius classes are kept, and a change rebuilds only the tiles it touches", async () => {
+  const nav = room(await engine(), { tileCells: 16, world: { min: [-4, -4], max: [4, 4] } });
   const first = nav.prepare(0.2);
-  assert.ok(first.polygons > 0);
+  assert.ok(first.polygons > 0 && first.tilesBuilt === first.tilesWithFloor && first.tilesBuilt > 20, `built ${first.tilesBuilt}`);
   assert.ok(Math.abs(first.classRadius - 0.2) < 1e-6);
+  assert.equal(nav.prepare(0.2).tilesBuilt, 0, "up to date");
   assert.ok(Math.abs(nav.prepare(0.21).classRadius - 0.225) < 1e-6, "rounded up to the 2.5 cm class");
   for (const radius of [0.3, 0.4, 0.5, 0.2]) nav.prepare(radius);
-  // A change invalidates every class; the next query rebuilds.
-  nav.setObstacle("post", [{ kind: "cylinder", center: [0, 0.5, -2], radius: 0.1, halfHeight: 0.5 }]);
-  assert.notEqual(nav.findPath([-1, 0, -2], [1, 0, -2], { radius: 0.2 }).points.length, 6);
+  // A small obstacle in a corner: only the tiles within its reach rebuild.
+  nav.setObstacle("post", [{ kind: "cylinder", center: [-2.5, 0.5, -2.5], radius: 0.1, halfHeight: 0.5 }]);
+  const update = nav.prepare(0.2);
+  assert.ok(update.tilesBuilt > 0 && update.tilesBuilt <= 9, `rebuilt ${update.tilesBuilt} of ${update.tilesWithFloor}`);
+  assert.notEqual(nav.findPath([-2.5, 0, -2], [-2.5, 0, -2.9], { radius: 0.2 }).status, "success");
   nav.dispose();
 });
 
@@ -402,4 +418,93 @@ test("memory stays flat across 1000 build and dispose cycles", async () => {
 test("a module that fails to instantiate rejects the load", async () => {
   await assert.rejects(loadNavigationEngine({ wasm: new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1]) }));
   await assert.rejects(loadNavigationEngine({ wasm: () => Promise.reject(new Error("fetch failed")) }), /fetch failed/);
+});
+
+test("tile seams: paths, raycasts, nearest points, wall distances and footprints agree with a single-tile mesh", async () => {
+  const e = await engine();
+  // 1.6 m tiles (25 over the world) against one 8 m tile; tile borders at x, z = -2.4, -0.8, 0.8, 2.4, and the
+  // obstacles straddle them.
+  const config = (tileCells: number): NavMeshConfig => ({ tileCells, world: { min: [-4, -4], max: [4, 4] } });
+  const tiled = room(e, config(32));
+  const single = room(e, config(160));
+  for (const nav of [tiled, single]) {
+    nav.setObstacle("post", [{ kind: "cylinder", center: [0.8, 0.5, -0.8], radius: 0.25, halfHeight: 0.5 }]);
+    nav.setObstacle("crate", [{ kind: "box", center: [-0.8, 0.3, 0.8], half: [0.3, 0.3, 0.3], rotation: [0, Math.sin(0.3), 0, Math.cos(0.3)] }]);
+  }
+  assert.equal(tiled.prepare(0.2).tilesWithFloor, 25);
+  assert.equal(single.prepare(0.2).tilesWithFloor, 1);
+  let seed = 7;
+  const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296) * 5.4 - 2.7;
+  let compared = 0, ratio = 0, worst = 0;
+  for (let i = 0; i < 60; i++) {
+    const a: Vec3 = [rnd(), 0, rnd()], b: Vec3 = [rnd(), 0, rnd()];
+    // Endpoints on the mesh (a point inside an obstacle snaps to a polygon a quantisation step either side of
+    // the snap box's edge).
+    if (!tiled.nearest(a, { radius: 0.2 })?.over || !single.nearest(b, { radius: 0.2 })?.over) continue;
+    const pt = tiled.findPath(a, b, { radius: 0.2 }), ps = single.findPath(a, b, { radius: 0.2 });
+    assert.equal(pt.status, ps.status, `status ${i}`);
+    if (pt.status !== "success") continue;
+    compared++;
+    ratio += pt.length / ps.length;
+    worst = Math.max(worst, pt.length / ps.length);
+    // Clearance across seams (walls, bench, post and crate) at every corner and along every segment.
+    for (let k = 3; k < pt.points.length; k += 3) {
+      for (let u = 0; u <= 10; u++) {
+        const x = pt.points[k - 3]! + ((pt.points[k]! - pt.points[k - 3]!) * u) / 10, z = pt.points[k - 1]! + ((pt.points[k + 2]! - pt.points[k - 1]!) * u) / 10;
+        const d = tiled.wallDistance([x, 0, z]);
+        assert.ok(d.distance >= 0.2 - 1e-4, `path ${i} at (${x}, ${z}): ${d.distance} from ${d.nearest}`);
+      }
+    }
+  }
+  assert.ok(compared > 25, `compared ${compared}`);
+  // Seams cut polygons, and Detour's A* (portal midpoints) may pick another corridor: equal on average.
+  assert.ok(ratio / compared < 1.02 && worst < 1.12, `length ratio mean ${ratio / compared}, worst ${worst}`);
+  // A straight walk across tile borders.
+  assert.equal(tiled.raycast([-2.3, 0, -2.5, 2.3, 0, -2.5], { radius: 0.2 }).clear, true);
+  const blocked = tiled.raycast([-2.3, 0, -0.8, 2.3, 0, -0.8], { radius: 0.2 });
+  const blockedSingle = single.raycast([-2.3, 0, -0.8, 2.3, 0, -0.8], { radius: 0.2 });
+  assert.equal(blocked.clear, false);
+  assert.ok(Math.abs(blocked.t - blockedSingle.t) * 4.6 < 0.1, `hit ${blocked.t} vs ${blockedSingle.t}`);
+  // Nearest points and wall distances on tile borders.
+  for (const p of [[0, 0, 0.8], [0.8, 0, -0.4], [-0.8, 0, 2.4], [2.4, 0, 2.4]] as Vec3[]) {
+    const nt = tiled.nearest(p, { radius: 0.2 }), ns = single.nearest(p, { radius: 0.2 });
+    assert.ok(nt && ns && Math.hypot(nt.point[0] - ns.point[0], nt.point[2] - ns.point[2]) < 0.1, `nearest at ${p}`);
+    const wt = tiled.wallDistance(p), ws = single.wallDistance(p);
+    assert.equal(wt.nearest, ws.nearest);
+    assert.ok(Math.abs(wt.distance - ws.distance) <= tiled.cellSize, `wall at ${p}: ${wt.distance} vs ${ws.distance}`);
+  }
+  // Footprints straddling four tiles: clear, and against the post.
+  assert.equal(tiled.boxClear({ center: [2.4, 0.25, 0.8], yaw: 0.3, half: [0.4, 0.25, 0.4] }).clear, true);
+  assert.equal(tiled.boxClear({ center: [0.8, 0.25, -1.3], yaw: 0, half: [0.5, 0.25, 0.3] }).obstacle, "post");
+  // Ignoring an obstacle across a seam: a stand spot 0.1 m from the post, which straddles four tiles.
+  const spot: Vec3 = [0.8, 0, -0.8 - 0.25 - 0.1];
+  assert.notEqual(tiled.findPath([-2, 0, -2.2], spot, { radius: 0.25 }).status, "success");
+  assert.equal(tiled.findPath([-2, 0, -2.2], spot, { radius: 0.25, ignore: "post" }).status, "success");
+  // Random points across the tiles are reachable.
+  const random = tiled.randomPoints([0, 0, 0], 2.5, 20, { radius: 0.2, seed: 3 });
+  for (let k = 0; k < random.length; k += 3) assert.equal(tiled.reachable([2.5, 0, 2.5], [random[k]!, random[k + 1]!, random[k + 2]!], { radius: 0.2 }), true);
+  tiled.dispose();
+  single.dispose();
+});
+
+test("floor pieces stream in and out by region", async () => {
+  const e = await engine();
+  const nav = e.createNavMesh({ tileCells: 32, world: { min: [-8, -4], max: [8, 4] } });
+  const a = floorRect(-6, -1, -2, 1, 0), bridge = floorRect(-2, -0.5, 2, 0.5, 0), b = floorRect(2, -1, 6, 1, 0);
+  nav.setFloor("a", a.vertices, a.indices);
+  nav.setFloor("b", b.vertices, b.indices);
+  assert.equal(nav.findPath([-5, 0, 0], [5, 0, 0], { radius: 0.2 }).status, "partial", "two islands");
+  nav.setFloor("bridge", bridge.vertices, bridge.indices);
+  const joined = nav.findPath([-5, 0, 0], [5, 0, 0], { radius: 0.2 });
+  assert.equal(joined.status, "success");
+  assert.ok(Math.abs(joined.length - 10) < 0.01);
+  const removed = nav.prepare(0.2);
+  assert.equal(removed.tilesBuilt, 0);
+  nav.removeFloor("bridge");
+  assert.ok(nav.prepare(0.2).tilesBuilt > 0);
+  assert.equal(nav.findPath([-5, 0, 0], [5, 0, 0], { radius: 0.2 }).status, "partial");
+  nav.removeFloor("b");
+  assert.equal(nav.findPath([-5, 0, 0], [5, 0, 0], { radius: 0.2 }).status, "partial");
+  assert.equal(nav.nearest([5, 0, 0], { radius: 0.2 }), null, "no floor there any more");
+  nav.dispose();
 });
