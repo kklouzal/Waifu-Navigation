@@ -1,0 +1,6 @@
+{
+  "$schema": "https://unpkg.com/knip/schema.json",
+  "entry": ["src/index.ts", "tests/**/*.ts", "scripts/**/*.{mjs,mts}"],
+  "project": ["src/**/*.ts", "tests/**/*.ts", "scripts/**/*.{mjs,mts}"],
+  "ignore": ["third_party/**", "wasm/**"]
+}

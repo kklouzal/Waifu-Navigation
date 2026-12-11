@@ -27,14 +27,29 @@
     "build:wasm": "scripts/build-wasm.sh",
     "check": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "node scripts/verify-wasm.mjs && node --import tsx --test tests/*.test.ts",
-    "verify:wasm": "node scripts/verify-wasm.mjs"
+    "verify:wasm": "node scripts/verify-wasm.mjs",
+    "lint": "eslint .",
+    "knip": "knip --include files,exports,types,dependencies,unlisted,unresolved,duplicates --reporter compact"
   },
-  "keywords": ["navigation", "navmesh", "recast", "detour", "pathfinding", "wasm"],
+  "keywords": [
+    "navigation",
+    "navmesh",
+    "recast",
+    "detour",
+    "pathfinding",
+    "wasm"
+  ],
   "license": "MIT",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/node": "^24.10.2",
+    "eslint": "^10.17.0",
+    "knip": "^6.55.0",
     "tsx": "^4.20.6",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.75.0"
   }
 }
