@@ -23,11 +23,11 @@ SOURCES=("$RN"/Recast/Source/*.cpp "$RN"/Detour/Source/*.cpp "$ROOT/native/rn_re
 # -ffp-contract=off: no fused multiply-add, so the SIMD and scalar modules compute identical floats.
 # DT_VIRTUAL_QUERYFILTER: upstream's switch for a derived query filter (the shim's clearance filter).
 # RC_DISABLE_ASSERTS: upstream's release switch (the shim validates every input instead).
-OPT=(${OPT_FLAGS:--O3})
+read -r -a OPT <<< "${OPT_FLAGS:--O3}"
 COMMON=("${OPT[@]}" -std=c++17 -ffp-contract=off -fno-exceptions -fno-rtti -DNDEBUG -DRC_DISABLE_ASSERTS -DDT_VIRTUAL_QUERYFILTER
-  -I"$RN/Recast/Include" -I"$RN/Detour/Include" -ffile-prefix-map="$ROOT"=.
+  -I"$RN/Recast/Include" -I"$RN/Detour/Include" -ffile-prefix-map="$ROOT=."
   -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=16MB -sMAXIMUM_MEMORY=1GB
-  -sABORTING_MALLOC=0 -sEXPORTED_FUNCTIONS="$EXPORTS" -sEXPORTED_RUNTIME_METHODS=HEAPF32,HEAP32 -sFILESYSTEM=0 -sASSERTIONS=0)
+  -sABORTING_MALLOC=0 -sEXPORTED_FUNCTIONS="$EXPORTS" "-sEXPORTED_RUNTIME_METHODS=HEAPF32,HEAP32" -sFILESYSTEM=0 -sASSERTIONS=0)
 # One module, -O3, no -msimd128: measured, the SIMD build was no faster (Recast and Detour are scalar code;
 # rebuild 17.6 vs 17.0 ms, path query 7.4 vs 7.3 us, identical output) and -Os was slower (rebuild 21 ms,
 # path 8.1 us). The loader is given the module's bytes (instantiateWasm), so its default file name is unused.

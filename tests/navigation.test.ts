@@ -468,10 +468,10 @@ test("tile seams: paths, raycasts, nearest points, wall distances and footprints
   // Nearest points and wall distances on tile borders.
   for (const p of [[0, 0, 0.8], [0.8, 0, -0.4], [-0.8, 0, 2.4], [2.4, 0, 2.4]] as Vec3[]) {
     const nt = tiled.nearest(p, { radius: 0.2 }), ns = single.nearest(p, { radius: 0.2 });
-    assert.ok(nt && ns && Math.hypot(nt.point[0] - ns.point[0], nt.point[2] - ns.point[2]) < 0.1, `nearest at ${p}`);
+    assert.ok(nt && ns && Math.hypot(nt.point[0] - ns.point[0], nt.point[2] - ns.point[2]) < 0.1, `nearest at ${p.join(",")}`);
     const wt = tiled.wallDistance(p), ws = single.wallDistance(p);
     assert.equal(wt.nearest, ws.nearest);
-    assert.ok(Math.abs(wt.distance - ws.distance) <= tiled.cellSize, `wall at ${p}: ${wt.distance} vs ${ws.distance}`);
+    assert.ok(Math.abs(wt.distance - ws.distance) <= tiled.cellSize, `wall at ${p.join(",")}: ${wt.distance} vs ${ws.distance}`);
   }
   // Footprints straddling four tiles: clear, and against the post.
   assert.equal(tiled.boxClear({ center: [2.4, 0.25, 0.8], yaw: 0.3, half: [0.4, 0.25, 0.4] }).clear, true);

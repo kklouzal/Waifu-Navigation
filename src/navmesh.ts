@@ -190,10 +190,8 @@ export const DEFAULT_NAVMESH_CONFIG = {
 
 export class NavMesh {
   private handle: number;
-  private readonly slots = new Map<string, number>();
-  private readonly ids: (string | null)[] = new Array<string | null>(NAVIGATION_LIMITS.obstacles).fill(null);
-  private readonly floorSlots = new Map<string, number>();
-  private readonly floorIds: (string | null)[] = new Array<string | null>(NAVIGATION_LIMITS.floors).fill(null);
+  private readonly obstacles = new SlotIds(NAVIGATION_LIMITS.obstacles);
+  private readonly floors = new SlotIds(NAVIGATION_LIMITS.floors);
   private lastStats: BuildStats | null = null;
   /** Resolved radius limit and class step (m). */
   readonly radius: { readonly max: number; readonly step: number };
@@ -270,39 +268,30 @@ export class NavMesh {
       const index = indices[i]!;
       if (!Number.isInteger(index) || index < 0 || index >= nv) throw new NavigationInputError("setFloor", -5);
     }
-    let slot = this.floorSlots.get(id);
-    const isNew = slot === undefined;
-    if (slot === undefined) {
-      slot = this.floorIds.indexOf(null);
-      if (slot < 0) throw new NavigationInputError("setFloor", -1);
-    }
-    const s = slot;
+    const slot = this.floors.slotFor(id);
+    if (slot < 0) throw new NavigationInputError("setFloor", -1);
     const e = this.engine;
     e.withRegion(vertices.length + indices.length, (p) => {
       e.writeFloats(p, vertices);
       const tris = p + vertices.length * 4;
       e.writeInts(tris, indices);
-      e.call("setFloor", "rn_set_floor", h, s, p, nv, tris, nt);
+      e.call("setFloor", "rn_set_floor", h, slot, p, nv, tris, nt);
     });
-    if (isNew) {
-      this.floorSlots.set(id, s);
-      this.floorIds[s] = id;
-    }
+    this.floors.assign(id, slot);
   }
 
   /** Removes the floor piece `id` (its tiles rebuild without it); false when there is none. */
   removeFloor(id: string): boolean {
     const h = this.live();
-    const slot = this.floorSlots.get(id);
+    const slot = this.floors.slotOf(id);
     if (slot === undefined) return false;
     this.engine.call("removeFloor", "rn_remove_floor", h, slot);
-    this.floorSlots.delete(id);
-    this.floorIds[slot] = null;
+    this.floors.release(id, slot);
     return true;
   }
 
   get floorPieceIds(): string[] {
-    return [...this.floorSlots.keys()];
+    return this.floors.ids();
   }
 
   /** Adds or replaces an obstacle (one or more shapes) under `id`. */
@@ -311,41 +300,32 @@ export class NavMesh {
     if (typeof id !== "string" || id.length === 0 || shapes.length === 0) throw new NavigationInputError("setObstacle", -5);
     if (shapes.length > NAVIGATION_LIMITS.shapesPerObstacle) throw new NavigationInputError("setObstacle", -1);
     const records = encodeShapes(shapes);
-    let slot = this.slots.get(id);
-    const isNew = slot === undefined;
-    if (slot === undefined) {
-      slot = this.ids.indexOf(null);
-      if (slot < 0) throw new NavigationInputError("setObstacle", -1);
-    }
-    const s = slot;
+    const slot = this.obstacles.slotFor(id);
+    if (slot < 0) throw new NavigationInputError("setObstacle", -1);
     const e = this.engine;
     e.withRegion(records.length, (p) => {
       e.writeFloats(p, records);
-      e.call("setObstacle", "rn_set_obstacle", h, s, p, records.length);
+      e.call("setObstacle", "rn_set_obstacle", h, slot, p, records.length);
     });
-    if (isNew) {
-      this.slots.set(id, s);
-      this.ids[s] = id;
-    }
+    this.obstacles.assign(id, slot);
   }
 
   /** Removes an obstacle; false when no obstacle has that id. */
   removeObstacle(id: string): boolean {
     const h = this.live();
-    const slot = this.slots.get(id);
+    const slot = this.obstacles.slotOf(id);
     if (slot === undefined) return false;
     this.engine.call("removeObstacle", "rn_remove_obstacle", h, slot);
-    this.slots.delete(id);
-    this.ids[slot] = null;
+    this.obstacles.release(id, slot);
     return true;
   }
 
   hasObstacle(id: string): boolean {
-    return this.slots.has(id);
+    return this.obstacles.slotOf(id) !== undefined;
   }
 
   get obstacleIds(): string[] {
-    return [...this.slots.keys()];
+    return this.obstacles.ids();
   }
 
   /**
@@ -512,7 +492,7 @@ export class NavMesh {
       const code = e.call("boxClear", "rn_box_clear", h, p, slot, o);
       if (code === 0) return { clear: true, reason: "clear", obstacle: null };
       if (code === 1) return { clear: false, reason: "off-floor", obstacle: null };
-      return { clear: false, reason: "obstacle", obstacle: this.ids[e.readFloat(o)] ?? null };
+      return { clear: false, reason: "obstacle", obstacle: this.obstacles.idAt(e.readFloat(o)) };
     });
   }
 
@@ -529,7 +509,7 @@ export class NavMesh {
     for (let at = 0; at < data.length; ) {
       const flags = data[at + 1]!;
       const n = data[at + 2]!;
-      polygons.push({ owner: flags > 0 ? (this.ids[flags - 1] ?? null) : null, vertices: data.slice(at + 3, at + 3 + 3 * n) });
+      polygons.push({ owner: flags > 0 ? this.obstacles.idAt(flags - 1) : null, vertices: data.slice(at + 3, at + 3 + 3 * n) });
       at += 3 + 3 * n;
     }
     return polygons;
@@ -552,7 +532,7 @@ export class NavMesh {
 
   private ignoreSlot(ignore: string | undefined): number {
     if (ignore === undefined) return -1;
-    return this.slots.get(ignore) ?? -1;
+    return this.obstacles.slotOf(ignore) ?? -1;
   }
 
   private queryArgs(options: QueryOptions): { radius: number; ignore: number; snapH: number; snapV: number } {
@@ -567,7 +547,47 @@ export class NavMesh {
   private wallResult(distance: number, owner: number): WallDistance {
     if (owner === -2) return { distance: 0, nearest: null };
     if (owner === -1) return { distance, nearest: "edge" };
-    return { distance, nearest: this.ids[owner] ?? null };
+    return { distance, nearest: this.obstacles.idAt(owner) };
+  }
+}
+
+/**
+ * String ids over a native slot table (floor pieces, obstacles). A set takes `slotFor` its id, makes the native call
+ * and then `assign`s it, so a rejected call leaves the table unchanged.
+ */
+class SlotIds {
+  private readonly slots = new Map<string, number>();
+  private readonly byIndex: (string | null)[];
+
+  constructor(capacity: number) {
+    this.byIndex = new Array<string | null>(capacity).fill(null);
+  }
+
+  slotOf(id: string): number | undefined {
+    return this.slots.get(id);
+  }
+
+  /** The slot `id` holds, else a free one (-1 when the table is full). */
+  slotFor(id: string): number {
+    return this.slots.get(id) ?? this.byIndex.indexOf(null);
+  }
+
+  idAt(slot: number): string | null {
+    return this.byIndex[slot] ?? null;
+  }
+
+  assign(id: string, slot: number): void {
+    this.slots.set(id, slot);
+    this.byIndex[slot] = id;
+  }
+
+  release(id: string, slot: number): void {
+    this.slots.delete(id);
+    this.byIndex[slot] = null;
+  }
+
+  ids(): string[] {
+    return [...this.slots.keys()];
   }
 }
 

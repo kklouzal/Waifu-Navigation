@@ -181,7 +181,7 @@ export class NavigationEngine {
     else for (let i = 0; i < values.length; i++) heap[base + i] = values[i]!;
   }
 
-  /** @internal Writes 32-bit integers at a byte pointer plus an element offset (non-integers are sent as NaN-free truncations by the caller's validation). */
+  /** @internal Writes 32-bit integers at a byte pointer plus an element offset (callers pass validated integers: HEAP32 truncates others, NaN to 0). */
   writeInts(pointer: number, values: ArrayLike<number>, offset = 0): void {
     const heap = this.module.HEAP32;
     const base = pointer / 4 + offset;

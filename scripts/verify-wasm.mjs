@@ -1,7 +1,9 @@
 // Verifies the committed WASM modules and loader against wasm/SHA256SUMS (written by build-wasm.sh).
+import console from "node:console";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import process from "node:process";
+import { fileURLToPath, URL } from "node:url";
 
 const dir = fileURLToPath(new URL("../wasm/", import.meta.url));
 const lines = readFileSync(`${dir}SHA256SUMS`, "utf8").trim().split("\n");
