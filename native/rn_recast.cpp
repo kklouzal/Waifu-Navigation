@@ -39,14 +39,14 @@
 #define RN_API extern "C" EMSCRIPTEN_KEEPALIVE
 
 // Error codes (negative returns).
-#define RN_ERR_LIMIT -1
-#define RN_ERR_NONFINITE -2
-#define RN_ERR_QUAT -3
-#define RN_ERR_HANDLE -4
-#define RN_ERR_PARAM -5
-#define RN_ERR_STATE -6
-#define RN_ERR_MEMORY -7
-#define RN_ERR_BUILD -8
+#define RN_ERR_LIMIT ( -1 )
+#define RN_ERR_NONFINITE ( -2 )
+#define RN_ERR_QUAT ( -3 )
+#define RN_ERR_HANDLE ( -4 )
+#define RN_ERR_PARAM ( -5 )
+#define RN_ERR_STATE ( -6 )
+#define RN_ERR_MEMORY ( -7 )
+#define RN_ERR_BUILD ( -8 )
 
 // Limits.
 #define RN_MAX_NAVMESHES 32
@@ -444,9 +444,9 @@ static int parseShape( const float* rec, int avail, rnShape* s, int* used )
 		if ( !( h[0] > 0.0f && h[1] > 0.0f && h[2] > 0.0f ) )
 			return RN_ERR_PARAM;
 		// Rotation matrix columns (x y z axes) from the quaternion.
-		float ax[3] = { 1 - 2 * ( y * y + z * z ), 2 * ( x * y + z * w ), 2 * ( x * z - y * w ) };
-		float ay[3] = { 2 * ( x * y - z * w ), 1 - 2 * ( x * x + z * z ), 2 * ( y * z + x * w ) };
-		float az[3] = { 2 * ( x * z + y * w ), 2 * ( y * z - x * w ), 1 - 2 * ( x * x + y * y ) };
+		const float ax[3] = { 1 - 2 * ( y * y + z * z ), 2 * ( x * y + z * w ), 2 * ( x * z - y * w ) };
+		const float ay[3] = { 2 * ( x * y - z * w ), 1 - 2 * ( x * x + z * z ), 2 * ( y * z + x * w ) };
+		const float az[3] = { 2 * ( x * z + y * w ), 2 * ( y * z - x * w ), 1 - 2 * ( x * x + y * y ) };
 		float corners[24];
 		for ( int i = 0; i < 8; ++i )
 		{
@@ -1101,7 +1101,7 @@ static int buildClassTile( rnNavmesh* m, const rnClass* k, int ti, unsigned char
 	rcPolyMeshDetail* dmesh = NULL;
 	unsigned short* polyFlags = NULL;
 	int nregions = 0;
-	double t1 = t0, t2 = t0, t3 = t0, t4 = t0, t5 = t0;
+	double t1, t2, t3, t4, t5;
 	if ( d1 == NULL || d2 == NULL || o1 == NULL || keys == NULL || newReg == NULL || stack == NULL || regKey == NULL )
 	{
 		err = RN_ERR_MEMORY;
@@ -1365,7 +1365,7 @@ static int updateClass( rnNavmesh* m, rnClass* k )
 	int built = 0;
 	for ( int ti = 0; ti < m->tilesX * m->tilesZ; ++ti )
 	{
-		rnTile* t = &m->tiles[ti];
+		const rnTile* t = &m->tiles[ti];
 		if ( k->tileVersion[ti] == t->version )
 			continue;
 		const dtTileRef old = k->nav->getTileRefAt( ti % m->tilesX, ti / m->tilesX, 0 );
@@ -1493,7 +1493,7 @@ class rnFilter : public dtQueryFilter
 public:
 	int ignore; // owner slot + 1, or 0
 	explicit rnFilter( int ig ) : ignore( ig ) {}
-	virtual bool passFilter( const dtPolyRef, const dtMeshTile*, const dtPoly* poly ) const
+	bool passFilter( const dtPolyRef /*ref*/, const dtMeshTile* /*tile*/, const dtPoly* poly ) const override
 	{
 		const int area = poly->getArea();
 		return area == RN_AREA_CLEAR || ( ignore != 0 && area == RN_AREA_OWNED && poly->flags == ignore );
@@ -1600,7 +1600,7 @@ RN_API int rn_find_path( int handle, const float* in, float radius, int ignore, 
 	out[0] = 2.0f;
 	if ( k->query == NULL )
 		return 0;
-	dtNavMeshQuery* q = k->query;
+	const dtNavMeshQuery* q = k->query;
 	rnFilter filter( ignore + 1 );
 	const float ext[3] = { snapH, snapV, snapH };
 	dtPolyRef startRef = 0, endRef = 0;
@@ -1674,7 +1674,7 @@ RN_API int rn_raycast( int handle, const float* points, int count, float radius,
 	out[1] = -1.0f;
 	if ( k->query == NULL )
 		return 0;
-	dtNavMeshQuery* q = k->query;
+	const dtNavMeshQuery* q = k->query;
 	rnFilter filter( ignore + 1 );
 	const float ext[3] = { snapH, snapV, snapH };
 	dtPolyRef ref = 0;
@@ -1819,7 +1819,7 @@ static int spanAt( rnNavmesh* m, const float* p, const rnTile** tile )
 	if ( fx < 0.0f || fz < 0.0f || fx >= (float)m->tilesX || fz >= (float)m->tilesZ )
 		return -1;
 	const int ti = (int)fx + (int)fz * m->tilesX;
-	rnTile* t = &m->tiles[ti];
+	const rnTile* t = &m->tiles[ti];
 	if ( !t->hasFloor )
 		return -1;
 	if ( !t->built )
@@ -1999,7 +1999,7 @@ RN_API int rn_export( int handle, float radius, float* out, int max )
 	if ( max < 0 || ( max > 0 && out == NULL ) )
 		return RN_ERR_PARAM;
 	int err = 0;
-	rnClass* k = classFor( m, radius, &err );
+	const rnClass* k = classFor( m, radius, &err );
 	if ( k == NULL )
 		return err;
 	const dtNavMesh* nav = k->nav;
