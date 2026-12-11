@@ -1,0 +1,40 @@
+{
+  "name": "waifu-navigation",
+  "version": "0.1.0",
+  "description": "Recast/Detour (WASM) navigation meshes for a walking character: one mesh for every agent radius, obstacles by id, validated queries.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./wasm/recast.wasm": "./wasm/recast.wasm"
+  },
+  "files": [
+    "dist",
+    "wasm/recast.mjs",
+    "wasm/recast.d.mts",
+    "wasm/recast.wasm",
+    "wasm/SHA256SUMS",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "build:wasm": "scripts/build-wasm.sh",
+    "check": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "node scripts/verify-wasm.mjs && node --import tsx --test tests/*.test.ts",
+    "verify:wasm": "node scripts/verify-wasm.mjs"
+  },
+  "keywords": ["navigation", "navmesh", "recast", "detour", "pathfinding", "wasm"],
+  "license": "MIT",
+  "engines": { "node": ">=22" },
+  "devDependencies": {
+    "@types/node": "^24.10.2",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3"
+  }
+}
