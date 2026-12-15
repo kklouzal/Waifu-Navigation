@@ -29,8 +29,8 @@ async function instantiate(source: WasmSource, imports: WebAssembly.Imports): Pr
 export async function loadNavigationEngine(options: LoadNavigationEngineOptions): Promise<NavigationEngine> {
   const started = performance.now();
   const source = typeof options.wasm === "function" ? options.wasm() : options.wasm;
-  // A failed instantiation rejects the load. The loader's receive callback is never called with a failure:
-  // Emscripten would read exports from it and throw inside our handler, leaving the load pending forever.
+  // Emscripten can throw in receive() for valid WebAssembly with incompatible exports.
+  // Its module promise then stays pending, so forward failures from either stage to the race.
   let rejectLoad: (error: unknown) => void = () => {};
   const failed = new Promise<never>((_, reject) => {
     rejectLoad = reject;
@@ -38,7 +38,7 @@ export async function loadNavigationEngine(options: LoadNavigationEngineOptions)
   const module = await Promise.race([
     createRecastModule({
       instantiateWasm(imports, receive) {
-        instantiate(source, imports).then((result) => receive(result.instance, result.module), rejectLoad);
+        instantiate(source, imports).then((result) => receive(result.instance, result.module)).catch(rejectLoad);
         return {};
       },
       printErr: (text) => console.warn("[recast]", text)

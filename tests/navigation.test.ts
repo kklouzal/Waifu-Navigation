@@ -420,6 +420,15 @@ test("a module that fails to instantiate rejects the load", async () => {
   await assert.rejects(loadNavigationEngine({ wasm: () => Promise.reject(new Error("fetch failed")) }), /fetch failed/);
 });
 
+test("a valid module with incompatible exports rejects promptly and a fresh load succeeds", { timeout: 5000 }, async () => {
+  const empty = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+  assert.ok(WebAssembly.validate(empty));
+  await assert.rejects(loadNavigationEngine({ wasm: empty }), Error);
+  const fresh = await loadNavigationEngine({ wasm });
+  fresh.createNavMesh().dispose();
+  fresh.dispose();
+});
+
 test("tile seams: paths, raycasts, nearest points, wall distances and footprints agree with a single-tile mesh", async () => {
   const e = await engine();
   // 1.6 m tiles (25 over the world) against one 8 m tile; tile borders at x, z = -2.4, -0.8, 0.8, 2.4, and the
