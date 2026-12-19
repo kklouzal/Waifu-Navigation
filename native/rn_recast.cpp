@@ -1541,9 +1541,11 @@ static int pointArgs( const float* p, int n )
 
 // A point counts as over the admitted mesh when its nearest admitted point is within 1 mm (planar): Detour's
 // inside test is strict, so a point exactly on a polygon edge (a tile border) would otherwise not count.
+#define RN_ON_MESH 1.0e-3f
+#define RN_ON_MESH_SQR 1.0e-6f
 static int overMesh( const float* query, const float* nearest, bool over )
 {
-	return over || dtVdist2DSqr( query, nearest ) <= 1.0e-6f;
+	return over || dtVdist2DSqr( query, nearest ) <= RN_ON_MESH_SQR;
 }
 
 // Nearest admitted point per query point: out 4 floats each (x y z, flag: 0 none within the snap extents,
@@ -1656,6 +1658,81 @@ RN_API int rn_find_path( int handle, const float* in, float radius, int ignore, 
 	return n;
 }
 
+// Casts sa -> sb (one polyline segment) from *ref, a polygon within RN_ON_MESH of sa. Detour walks from the start
+// polygon only if the segment crosses it (2D); otherwise it reports t = 0 with no polygon visited. A start that
+// counts as on the mesh (overMesh) can lie up to RN_ON_MESH outside its polygon, so the cast is then retried from
+// the other admitted polygons within that distance, nearest first, and *ref becomes the one the segment crosses.
+// When none does, the segment leaves the mesh at its start: hit->pathCount stays 0 and hit->hitNormal is the wall
+// normal (Detour's convention) of the edge of *ref nearest sa. Returns 0 with Detour's status in *st, RN_ERR_STATE
+// when Detour fails, or RN_ERR_LIMIT when more polygons than the candidate buffer lie in the millimetre box.
+static int castSegment( const dtNavMeshQuery* q, const dtQueryFilter* filter, float snapV, dtPolyRef* ref, const float* sa,
+						const float* sb, dtRaycastHit* hit, dtStatus* st )
+{
+	*st = q->raycast( *ref, sa, sb, filter, 0, hit );
+	if ( dtStatusFailed( *st ) )
+		return RN_ERR_STATE;
+	if ( hit->pathCount > 0 )
+		return 0;
+	const float box[3] = { RN_ON_MESH, snapV, RN_ON_MESH };
+	dtPolyRef cand[32];
+	float dist[32];
+	int n = 0;
+	const dtStatus qs = q->queryPolygons( sa, box, filter, cand, &n, 32 );
+	if ( dtStatusFailed( qs ) )
+		return RN_ERR_STATE;
+	if ( dtStatusDetail( qs, DT_BUFFER_TOO_SMALL ) )
+		return RN_ERR_LIMIT;
+	int kept = 0;
+	for ( int i = 0; i < n; ++i )
+	{
+		float cp[3];
+		if ( cand[i] == *ref || dtStatusFailed( q->closestPointOnPoly( cand[i], sa, cp, NULL ) ) )
+			continue;
+		const float d = dtVdist2DSqr( sa, cp );
+		if ( d > RN_ON_MESH_SQR )
+			continue;
+		// Insertion by distance; equal distances keep Detour's order (deterministic).
+		int j = kept++;
+		for ( ; j > 0 && dist[j - 1] > d; --j )
+		{
+			cand[j] = cand[j - 1];
+			dist[j] = dist[j - 1];
+		}
+		cand[j] = cand[i];
+		dist[j] = d;
+	}
+	for ( int i = 0; i < kept; ++i )
+	{
+		*st = q->raycast( cand[i], sa, sb, filter, 0, hit );
+		if ( dtStatusFailed( *st ) )
+			return RN_ERR_STATE;
+		if ( hit->pathCount > 0 )
+		{
+			*ref = cand[i];
+			return 0;
+		}
+	}
+	const dtMeshTile* tile = NULL;
+	const dtPoly* poly = NULL;
+	q->getAttachedNavMesh()->getTileAndPolyByRefUnsafe( *ref, &tile, &poly );
+	float best = FLT_MAX;
+	for ( int i = 0, nv = poly->vertCount; i < nv; ++i )
+	{
+		const float* va = &tile->verts[poly->verts[i] * 3];
+		const float* vb = &tile->verts[poly->verts[( i + 1 ) % nv] * 3];
+		float u;
+		const float d = dtDistancePtSegSqr2D( sa, va, vb, u );
+		if ( d < best )
+		{
+			best = d;
+			dtVset( hit->hitNormal, vb[2] - va[2], 0.0f, va[0] - vb[0] );
+		}
+	}
+	dtVnormalize( hit->hitNormal );
+	hit->t = 0.0f;
+	return 0;
+}
+
 // Casts the polyline points[0..count) along the admitted mesh, segment by segment. out (7 floats): [segment,
 // t, hit xyz, normal x z]; segment -1 when every segment is clear, -2 when the first point is not over an
 // admitted polygon within the snap extents (out[2..4] then hold the nearest admitted point and t the planar
@@ -1704,6 +1781,8 @@ RN_API int rn_raycast( int handle, const float* points, int count, float radius,
 		hit.maxPath = RN_MAX_PATH_POLYS;
 		const float* a = points + 3 * i;
 		const float* b = a + 3;
+		if ( a[0] == b[0] && a[2] == b[2] )
+			continue; // no planar extent: the cast is 2D, so it stays where the previous segment ended
 		// Upstream limitation: a ray lying exactly on a tile border line reports a false hit where it passes a
 		// tile corner (external links cover parts of the shared edge). Such a segment is cast 0.1 mm to the
 		// positive side of the border (far below the cell size); any other segment is cast as given.
@@ -1731,9 +1810,9 @@ RN_API int rn_raycast( int handle, const float* points, int count, float radius,
 			if ( across != 0 )
 				ref = across;
 		}
-		const dtStatus st = q->raycast( ref, sa, sb, &filter, 0, &hit );
-		if ( dtStatusFailed( st ) || hit.pathCount == 0 )
-			return RN_ERR_STATE;
+		dtStatus st = 0;
+		if ( ( err = castSegment( q, &filter, snapV, &ref, sa, sb, &hit, &st ) ) != 0 )
+			return err;
 		if ( hit.t != FLT_MAX || dtStatusDetail( st, DT_BUFFER_TOO_SMALL ) )
 		{
 			const float t = hit.t == FLT_MAX ? 0.0f : hit.t;

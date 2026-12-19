@@ -189,6 +189,28 @@ test("raycast along a polyline: clear, blocked with the hit, and an off-mesh sta
   nav.dispose();
 });
 
+test("raycast from a start up to 1 mm off the mesh edge (counted as on it): a hit at t = 0 outward, clear inward", async () => {
+  const e = await engine();
+  const nav = room(e, {}, false);
+  const edge = nav.nearest([2.95, 0, 0.13], { radius: 0.2 })!.point;
+  const start = [edge[0] + 0.0005, 0, edge[2]];
+  const out = nav.raycast([...start, edge[0] + 1, 0, edge[2] + 0.3], { radius: 0.2 });
+  assert.deepEqual([out.clear, out.startOff, out.segment, out.t], [false, false, 0, 0]);
+  assert.ok(out.normal && out.normal[0] < -0.99, `normal ${out.normal?.join(",")}`);
+  assert.equal(nav.raycast([...start, edge[0] - 1, 0, edge[2] + 0.3], { radius: 0.2 }).clear, true);
+  assert.equal(nav.raycast([...start, ...start, edge[0] - 1, 0, edge[2]], { radius: 0.2 }).clear, true, "zero-length segment");
+  // Just outside a boundary vertex shared by the polygons either side of a tile border, nearest the one the cast
+  // does not cross: it starts from the other.
+  const tiled = room(e, { tileCells: 32, world: { min: [-4, -4], max: [4, 4] } }, false);
+  const corner = tiled.nearest([0.8, 0, -2.95], { radius: 0.2 })!.point;
+  for (const side of [-1, 1]) {
+    const cast = tiled.raycast([0.8 + side * 0.0003, 0, corner[2] - 0.0005, 0.8 - side, 0, corner[2] + 1], { radius: 0.2 });
+    assert.equal(cast.clear, true, `side ${side}`);
+  }
+  nav.dispose();
+  tiled.dispose();
+});
+
 test("random points: within the radius, reachable, deterministic per seed", async () => {
   const nav = room(await engine());
   const a = nav.randomPoints([0, 0, -2], 1.5, 40, { radius: 0.2, seed: 42 });
