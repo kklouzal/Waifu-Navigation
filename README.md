@@ -70,7 +70,8 @@ rebuild more per change (15 and 25 ms); path quality was the same.
   `raycast` casts such a segment 0.1 mm to the positive side of the border. Points on a polygon edge count as on
   the mesh (Detour's inside test is strict), as does any point within 1 mm of it. Detour casts only from a polygon
   the segment crosses, so a segment starting that close outside its nearest polygon is cast from the admitted
-  polygon within 1 mm that it crosses; if none does, it leaves the mesh at its start (a hit at t = 0).
+  polygon within 1 mm on the same floor (within the climb) that it crosses; if none does, it leaves the mesh at
+  its start (a hit at t = 0).
 
 ## WASM boundary
 

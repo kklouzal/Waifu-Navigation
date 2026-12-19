@@ -209,6 +209,21 @@ test("raycast from a start up to 1 mm off the mesh edge (counted as on it): a hi
   }
   nav.dispose();
   tiled.dispose();
+  // Under a floor 1 m up (within the vertical snap) that extends past the lower floor's edge: the cast from just
+  // outside that edge is not taken over by the upper floor's polygon.
+  const decked = e.createNavMesh({ agentHeight: 0.5 });
+  const lower = floorRect(-3, -3, 2, 3, 0);
+  const deck = floorRect(-3, -3, 3, 3, 1);
+  decked.setFloor("lower", lower.vertices, lower.indices);
+  decked.setFloor("deck", deck.vertices, deck.indices);
+  const ledge = decked.nearest([1.95, 0, 0.13], { radius: 0.2 })!.point;
+  assert.ok(Math.abs(ledge[1]) < 0.05, `lower floor ${ledge.join(",")}`);
+  const below = decked.raycast([ledge[0] + 0.0005, 0, ledge[2], ledge[0] + 0.5, 0, ledge[2] + 0.1], {
+    radius: 0.2,
+    snap: { vertical: 1.5 }
+  });
+  assert.deepEqual([below.clear, below.segment, below.t], [false, 0, 0]);
+  decked.dispose();
 });
 
 test("random points: within the radius, reachable, deterministic per seed", async () => {

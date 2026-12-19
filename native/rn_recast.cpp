@@ -1661,11 +1661,13 @@ RN_API int rn_find_path( int handle, const float* in, float radius, int ignore, 
 // Casts sa -> sb (one polyline segment) from *ref, a polygon within RN_ON_MESH of sa. Detour walks from the start
 // polygon only if the segment crosses it (2D); otherwise it reports t = 0 with no polygon visited. A start that
 // counts as on the mesh (overMesh) can lie up to RN_ON_MESH outside its polygon, so the cast is then retried from
-// the other admitted polygons within that distance, nearest first, and *ref becomes the one the segment crosses.
-// When none does, the segment leaves the mesh at its start: hit->pathCount stays 0 and hit->hitNormal is the wall
-// normal (Detour's convention) of the edge of *ref nearest sa. Returns 0 with Detour's status in *st, RN_ERR_STATE
-// when Detour fails, or RN_ERR_LIMIT when more polygons than the candidate buffer lie in the millimetre box.
-static int castSegment( const dtNavMeshQuery* q, const dtQueryFilter* filter, float snapV, dtPolyRef* ref, const float* sa,
+// the other admitted polygons within that distance whose surface there is within `climb` of *ref's (the same
+// floor: the cast is 2D, so a floor above or below must not take it over), nearest first, and *ref becomes the
+// one the segment crosses. When none does, the segment leaves the mesh at its start: hit->pathCount stays 0 and
+// hit->hitNormal is the wall normal (Detour's convention) of the edge of *ref nearest sa. Returns 0 with Detour's
+// status in *st, RN_ERR_STATE when Detour fails, or RN_ERR_LIMIT when more polygons than the candidate buffer lie
+// in the search box.
+static int castSegment( const dtNavMeshQuery* q, const dtQueryFilter* filter, float climb, dtPolyRef* ref, const float* sa,
 						const float* sb, dtRaycastHit* hit, dtStatus* st )
 {
 	*st = q->raycast( *ref, sa, sb, filter, 0, hit );
@@ -1673,11 +1675,15 @@ static int castSegment( const dtNavMeshQuery* q, const dtQueryFilter* filter, fl
 		return RN_ERR_STATE;
 	if ( hit->pathCount > 0 )
 		return 0;
-	const float box[3] = { RN_ON_MESH, snapV, RN_ON_MESH };
+	float on[3];
+	if ( dtStatusFailed( q->closestPointOnPoly( *ref, sa, on, NULL ) ) )
+		return RN_ERR_STATE;
+	const float center[3] = { sa[0], on[1], sa[2] };
+	const float box[3] = { RN_ON_MESH, climb, RN_ON_MESH };
 	dtPolyRef cand[32];
 	float dist[32];
 	int n = 0;
-	const dtStatus qs = q->queryPolygons( sa, box, filter, cand, &n, 32 );
+	const dtStatus qs = q->queryPolygons( center, box, filter, cand, &n, 32 );
 	if ( dtStatusFailed( qs ) )
 		return RN_ERR_STATE;
 	if ( dtStatusDetail( qs, DT_BUFFER_TOO_SMALL ) )
@@ -1685,11 +1691,13 @@ static int castSegment( const dtNavMeshQuery* q, const dtQueryFilter* filter, fl
 	int kept = 0;
 	for ( int i = 0; i < n; ++i )
 	{
-		float cp[3];
-		if ( cand[i] == *ref || dtStatusFailed( q->closestPointOnPoly( cand[i], sa, cp, NULL ) ) )
+		if ( cand[i] == *ref )
 			continue;
+		float cp[3];
+		if ( dtStatusFailed( q->closestPointOnPoly( cand[i], sa, cp, NULL ) ) )
+			return RN_ERR_STATE;
 		const float d = dtVdist2DSqr( sa, cp );
-		if ( d > RN_ON_MESH_SQR )
+		if ( d > RN_ON_MESH_SQR || fabsf( cp[1] - on[1] ) > climb )
 			continue;
 		// Insertion by distance; equal distances keep Detour's order (deterministic).
 		int j = kept++;
@@ -1810,8 +1818,9 @@ RN_API int rn_raycast( int handle, const float* points, int count, float radius,
 			if ( across != 0 )
 				ref = across;
 		}
+		// Same floor: within the agent's climb (plus a cell height, the surface's quantisation) of the start polygon.
 		dtStatus st = 0;
-		if ( ( err = castSegment( q, &filter, snapV, &ref, sa, sb, &hit, &st ) ) != 0 )
+		if ( ( err = castSegment( q, &filter, m->cfg.agentClimb + m->cfg.ch, &ref, sa, sb, &hit, &st ) ) != 0 )
 			return err;
 		if ( hit.t != FLT_MAX || dtStatusDetail( st, DT_BUFFER_TOO_SMALL ) )
 		{
